@@ -1,0 +1,59 @@
+// main.fer — FerOS F0 kernel: print "Hello, FerOS" to serial (COM1)
+// and to the VGA text buffer, then signal QEMU (isa-debug-exit) and halt.
+//
+// Build:   ./build.sh            (ferra --emit-asm + as + ld)
+// Boot:    qemu-system-x86_64 -kernel build/feros.elf -serial stdio -display none \
+//              -device isa-debug-exit,iobase=0xf4,iosize=0x04
+// Expected: stdout "Hello, FerOS\r\n", QEMU exit code 0x21 (33).
+//
+// Freestanding notes (V3.0.md §1.7): no println!, no std::fs/thread/net.
+// Serial uses port I/O via asm!; VGA uses volatile raw-pointer writes.
+// Ferra has no hex literals, so all port numbers and addresses are decimal.
+
+fn serial_write_byte(b: u8) {
+    unsafe {
+        // Wait for the transmit-holding register to be empty (LSR bit 5).
+        // COM1 is port 1016 (0x3F8); the line-status register is port 1021 (0x3FD).
+        loop {
+            let mut status: u8 = 0;
+            asm!("in al, dx", in("dx") 1021u16, out("al") status);
+            if status & 32u8 != 0u8 {
+                break;
+            }
+        }
+        asm!("out dx, al", in("dx") 1016u16, in("al") b);
+    }
+}
+
+fn serial_write(s: &str) {
+    let mut i = 0;
+    while i < s.len() {
+        serial_write_byte(s[i] as u8);
+        i += 1;
+    }
+}
+
+fn vga_write(s: &str) {
+    unsafe {
+        let vga = 753664usize as *mut u16; // VGA text buffer (0xB8000), colour text mode
+        let mut i = 0;
+        while i < s.len() {
+            // 7 << 8 = light grey on black (0x07 attribute byte); volatile: the write must happen (§4).
+            vga.offset(i as isize).write_volatile((7u16 << 8) | (s[i] as u16));
+            i += 1;
+        }
+    }
+}
+
+fn main() {
+    serial_write("Hello, FerOS\r\n");
+    vga_write("Hello, FerOS");
+    // Gated exit for the F0 QEMU test: write 16 to the isa-debug-exit
+    // port (244 = 0xF4); QEMU exits with code (16 << 1) | 1 = 0x21 (33).
+    // On real hardware the port is undecoded, so the write is harmless;
+    // the loop {} after it is the real kernel halt path.
+    unsafe {
+        asm!("out dx, al", in("dx") 244u16, in("al") 16u8);
+    }
+    loop {}
+}

@@ -4,12 +4,28 @@ A server-first operating system written in [Ferra](https://github.com/datnp1003/
 
 ## Status
 
-Design only. The full design lives in [FEROS.md](FEROS.md) — 10 module groups
+Design + F0 done. The full design lives in [FEROS.md](FEROS.md) — 10 module groups
 (M1–M10) across 4 layers, a module dependency/impact map, and a phased roadmap
 (F0–F8, then user management, UI, and GPU after F8).
 
+**F0 (2026-12-10): the first kernel boots on QEMU.** `kernel/main.fer`
+prints "Hello, FerOS" to serial and VGA; `kernel/boot.s` is the 32-bit
+Multiboot2/PVH stub that switches to long mode. Details, decisions
+(V3.0.md §10 Q1), and measured gates: [F0.md](F0.md).
+
 FerOS needs Ferra v3.0 (freestanding mode, raw pointers, inline asm,
-`volatile`) before the first kernel code (phase F0) can be written.
+`volatile`) — released as Ferra 3.0.0.
+
+## Build and boot (F0)
+
+```sh
+./build.sh check   # Ferra 3.0.0 -> build/feros.elf, structural checks
+./qemu-test.sh     # needs qemu-system-x86_64: serial + VGA gates
+```
+
+Requires the Ferra 3.0.0 binary at
+`../ferra-lang/release/ferra-3.0.0-linux-x86_64` and GNU `as`/`ld`.
+QEMU: `apt-get install -y qemu-system-x86`.
 
 ## Design at a glance
 
