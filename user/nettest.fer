@@ -1,14 +1,14 @@
 // nettest.fer — FerOS ring-3 socket test program (F7).
 //
 // Run by the kernel's F7 self-test (from /bin/nettest) and by
-// qemu-test-f7.sh. It is the client half of the F7 gates:
+// tests/qemu/f7.sh. It is the client half of the F7 gates:
 //   TCP: connect to 10.0.2.2:9000, send "HELLO-FEROS", expect
 //        the byte-identical reply "HOST-REPLY".
 //   UDP: connect to 10.0.2.2:9001, send "PING-UDP!", expect
 //        the byte-identical reply "PONG-UDP!".
 // Exit codes: 0 = both exchanges passed; 2 = SKIP (no listener
 // on the host: the TCP connect is refused or times out — the
-// qemu-test.sh boot has no host listener, so this is the
+// tests/qemu/boot.sh boot has no host listener, so this is the
 // expected outcome there); 1 = a real failure (a connect that
 // succeeded but an exchange that did not come back
 // byte-identical). Messages are built with poke (no string

@@ -1,10 +1,10 @@
 #!/bin/sh
-# qemu-test-f7.sh — F7 networking gates: three boots, run sequentially
+# tests/qemu/f7.sh — F7 networking gates: three boots, run sequentially
 # (concurrent runs share build/test-disk.img and fail on QEMU's
-# write lock; run ./build.sh first).
+# write lock; run ./scripts/build.sh first).
 #
 #   Boot A1 (slirp + host listeners): the guest's F7 self-test T5
-#     runs /bin/nettest against a host listener (tools/hostlisten.py:
+#     runs /bin/nettest against a host listener (tests/host/hostlisten.py:
 #     TCP 127.0.0.1:9000, UDP 127.0.0.1:9001) and exchanges
 #     HELLO-FEROS/HOST-REPLY. Expected: "NET TCP OK" and the F7
 #     self-test reporting 4/5 with QEMU exiting 1 — the T5 UDP
@@ -15,12 +15,12 @@
 #     kernel at once, so this boot never reaches the shell.
 #   Boot A2 (slirp + hostfwd, no listeners): the F7 self-test
 #     skips the socket test (NET SKIP, 5/5), the shell runs
-#     /bin/netlisten, and a host client (tools/hostecho.py) connects
+#     /bin/netlisten, and a host client (tests/host/hostecho.py) connects
 #     via the slirp hostfwd tcp::9100-10.0.2.15:9100, sends
 #     HOST-HELLO and verifies the byte-identical echo. Expected:
 #     "NET LISTEN READY", "NET ECHO OK", "HOST ECHO OK", exit 33.
 #   Boot B (socket peer + host-initiated probes): QEMU connects
-#     its socket netdev to tools/hostpeer.py (the host 10.0.2.2),
+#     its socket netdev to tests/host/hostpeer.py (the host 10.0.2.2),
 #     which answers ARP, answers ICMP echo, serves TCP 9000 and
 #     UDP 9001, then probes the guest (ARP request, ICMP echo
 #     request, TCP connect to the guest's 9100 listen socket via
@@ -28,9 +28,9 @@
 #     5/5 passed", "NET TCP OK", "NET UDP OK", "NET LISTEN READY",
 #     "NET ECHO OK", and in the peer log "ARP REPLY RECEIVED",
 #     "ICMP ECHO REPLY RECEIVED", "HOST-INIT ECHO OK".
-# Usage: ./qemu-test-f7.sh
+# Usage: ./tests/qemu/f7.sh
 set -e
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/../.."
 
 QEMU="${QEMU:-qemu-system-x86_64}"
 if ! command -v "$QEMU" >/dev/null 2>&1; then
@@ -140,7 +140,7 @@ PYEOF
 
 echo "== Boot A1: slirp + host listeners (T5 TCP client) =="
 python3 tools/mkferfs.py build/test-disk.img build/hello.elf
-python3 tools/hostlisten.py > "$TMPDIR_F7/hostlisten.log" 2>&1 &
+python3 tests/host/hostlisten.py > "$TMPDIR_F7/hostlisten.log" 2>&1 &
 echo $! > "$TMPDIR_F7/hostlisten.pid"
 sleep 1
 set +e
@@ -165,7 +165,7 @@ kill "$(cat "$TMPDIR_F7/hostlisten.pid")" 2>/dev/null || true
 
 echo "== Boot A2: slirp + hostfwd (guest listen server) =="
 python3 tools/mkferfs.py build/test-disk.img build/hello.elf
-python3 tools/hostecho.py > "$TMPDIR_F7/hostecho.log" 2>&1 &
+python3 tests/host/hostecho.py > "$TMPDIR_F7/hostecho.log" 2>&1 &
 echo $! > "$TMPDIR_F7/hostecho.pid"
 set +e
 python3 build/f7drive.py --netdev "user,id=n0,hostfwd=tcp::9100-10.0.2.15:9100" \
@@ -192,7 +192,7 @@ echo "ok   Boot A2 exit code 33"
 
 echo "== Boot B: socket peer + host-initiated probes =="
 python3 tools/mkferfs.py build/test-disk.img build/hello.elf
-python3 tools/hostpeer.py --hostinit --delay 12 --log "$TMPDIR_F7/peer.log" \
+python3 tests/host/hostpeer.py --hostinit --delay 12 --log "$TMPDIR_F7/peer.log" \
     > "$TMPDIR_F7/peer.out" 2>&1 &
 echo $! > "$TMPDIR_F7/peer.pid"
 sleep 1

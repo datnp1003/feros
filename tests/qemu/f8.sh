@@ -1,7 +1,7 @@
 #!/bin/sh
-# qemu-test-f8.sh — F8 web server gates: two boots, run sequentially
+# tests/qemu/f8.sh — F8 web server gates: two boots, run sequentially
 # (concurrent runs share build/test-disk.img and fail on QEMU's
-# write lock; run ./build.sh first).
+# write lock; run ./scripts/build.sh first).
 #
 #   Boot 1 (default config, hostfwd 8080->80): the guest boots with
 #     the mkfs image (/etc/httpd.conf: port 80, root /www) and the
@@ -14,7 +14,7 @@
 #       GET /app.js      -> 200 application/javascript
 #       GET /data.json   -> 200 application/json
 #       GET /logo.png    -> 200 image/png, byte-identical to
-#                            tools/www/logo.png (7028 bytes: exercises
+#                            rootfs/www/logo.png (7028 bytes: exercises
 #                            the multi-chunk send path)
 #       GET /nope.txt    -> 404
 #       POST /api/echo {"name":"Dat"} -> 200 {"hello":"Dat"}
@@ -24,13 +24,13 @@
 #     ("GET / 200", "POST /api/echo 200", "GET /nope.txt 404").
 #     Boot time to "HTTPD listening" and curl latencies are recorded.
 #   Boot 2 (alt config, hostfwd 8081->8081): the image is rebuilt
-#     with tools/httpd-alt.conf (port 8081, root /www2); GET /
+#     with tests/qemu/httpd-alt.conf (port 8081, root /www2); GET /
 #     must return 200 with the www2 body ("WWW2 root"), and the
 #     transcript must show "HTTPD config port=8081 root=/www2".
 #     This proves the config file is honoured (port AND root).
-# Usage: ./qemu-test-f8.sh   (needs qemu-system-x86_64 + python3 + curl)
+# Usage: ./tests/qemu/f8.sh   (needs qemu-system-x86_64 + python3 + curl)
 set -e
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/../.."
 
 QEMU="${QEMU:-qemu-system-x86_64}"
 if ! command -v "$QEMU" >/dev/null 2>&1; then
@@ -198,7 +198,7 @@ def main():
                     {"server": "FerOS", "version": "0.8.0",
                      "phase": "F8"})
                 code, ctype, total, body = curl("GET", "/logo.png")
-                with open("tools/www/logo.png", "rb") as f:
+                with open("rootfs/www/logo.png", "rb") as f:
                     want_png = f.read()
                 note(code == 200 and ctype.split(";")[0] == "image/png"
                      and body == want_png,
@@ -296,7 +296,7 @@ echo "ok   Boot 1 driver exit code 0"
 echo "== Boot 2: alt config (port 8081, root /www2), curl via hostfwd 8081 =="
 python3 tools/mkferfs.py build/test-disk.img build/hello.elf build/args.elf \
     build/nettest.elf build/dnstest.elf build/netlisten.elf build/httpd.elf \
-    tools/httpd-alt.conf
+    tests/qemu/httpd-alt.conf
 set +e
 python3 build/f8drive.py --image build/test-disk.img --host-port 8081 \
     --guest-port 8081 --mode config --out "$TMPDIR_F8/boot2" \

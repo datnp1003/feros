@@ -12,7 +12,7 @@
 //   * yield (int 129) and sleep (wake tick) for tasks,
 //   * a page-fault handler that prints CR2 and exits the test.
 //
-// Build:   ./build.sh            (ferra --emit-asm + as + ld)
+// Build:   ./scripts/build.sh            (ferra --emit-asm + as + ld)
 // Boot:    qemu-system-x86_64 -kernel build/feros.elf -serial stdio -display none \
 //              -device isa-debug-exit,iobase=0xf4,iosize=0x04 -m 128M
 // Expected: serial "F2 self-test: 6/6 passed" + "PAGE FAULT ...",
@@ -2143,7 +2143,7 @@ fn blk_rw(drv: usize, is_write: bool, lba: usize, count: usize) -> bool {
 //
 // Guest config is static: IP 10.0.2.15, /24, gateway 10.0.2.2.
 // That matches QEMU slirp (the host is 10.0.2.2 there) and the
-// qemu-test-f7.sh socket peer (a Python host at 10.0.2.2), so the
+// tests/qemu/f7.sh socket peer (a Python host at 10.0.2.2), so the
 // same guest image runs on both (see F7.md).
 
 // One's-complement sum over a byte buffer, unfolded (no fold, no
@@ -9747,7 +9747,7 @@ fn main() {
     // send/receive and UDP send/receive against the host
     // listener. Exit 0 = both exchanges byte-identical;
     // exit 2 = SKIP (no listener on this boot — the
-    // qemu-test.sh boot has none, so this is expected there).
+    // tests/qemu/boot.sh boot has none, so this is expected there).
     // The load runs before the wait loop, and the wait loop
     // drains the network: the test task's socket syscalls poll
     // from the handler, but retransmits and RX processing also

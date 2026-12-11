@@ -1,6 +1,6 @@
 // netlisten.fer — FerOS ring-3 TCP listen server (F7).
 //
-// Run by qemu-test-f7.sh (from /bin/netlisten) and from the
+// Run by tests/qemu/f7.sh (from /bin/netlisten) and from the
 // shell. It is the server half of the F7 listen gate:
 //   listen on 10.0.2.15:9100, print "NET LISTEN READY", accept
 //   one connection, receive "HOST-HELLO" (10 bytes), echo those

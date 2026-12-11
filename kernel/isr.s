@@ -15,7 +15,7 @@
 #     before each stub; every stub body is <= 12 bytes), so
 #     stub_addr(v) = isr_0 + v*16 for v <= 47, isr_128 is the
 #     49th stub at isr_0 + 48*16, and isr_129 is the 50th stub
-#     at isr_0 + 49*16. check.sh asserts the stride.
+#     at isr_0 + 49*16. scripts/check.sh asserts the stride.
 #   * A stub pushes, from low to high address: [err][vec] — i.e. the
 #     error code is BELOW the vector number on the stack, so that
 #     isr_common sees [vec][err][RIP][CS][RFLAGS][RSP][SS], the same

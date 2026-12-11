@@ -1,11 +1,11 @@
 #!/bin/sh
-# qemu-test-f6.sh — the F6 interactive shell gates.
+# tests/qemu/f6.sh — the F6 interactive shell gates.
 #
 #   Gate 1 (serial session): boot build/feros.elf with the mkfs
 #     disk image and drive the shell through the serial console
 #     (stdin/stdout pipes — the input path is serial, not the PS/2
 #     keyboard; the keyboard path is already proven by
-#     qemu-test-f4.sh, and the shell reads both through fd 0).
+#     tests/qemu/f4.sh, and the shell reads both through fd 0).
 #     A Python expect-driver waits for the "feros$ " prompt, then
 #     sends one command at a time and checks the output segment
 #     before the next prompt:
@@ -24,11 +24,11 @@
 #     f4 skipped=1, F5 12/12 with f5 skipped=0, "HELLO FROM DISK",
 #     "PERSIST CREATED", the page-fault line) and prints the
 #     measured boot time to the shell prompt.
-#   Gate 2 (VGA) is covered by qemu-test.sh (row 6 "F6 PASS").
-# Usage: ./qemu-test-f6.sh   (needs qemu-system-x86_64 + python3;
-#   run ./build.sh first)
+#   Gate 2 (VGA) is covered by tests/qemu/boot.sh (row 6 "F6 PASS").
+# Usage: ./tests/qemu/f6.sh   (needs qemu-system-x86_64 + python3;
+#   run ./scripts/build.sh first)
 set -e
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/../.."
 
 QEMU="${QEMU:-qemu-system-x86_64}"
 if ! command -v "$QEMU" >/dev/null 2>&1; then

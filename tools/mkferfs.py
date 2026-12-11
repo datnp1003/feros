@@ -32,8 +32,8 @@ boot, proving the kernel-side write works on a pre-built image.
 Usage: ./tools/mkferfs.py [image] [hello.elf] [args.elf] [nettest.elf]
        [dnstest.elf] [netlisten.elf] [httpd.elf] [httpd.conf] [wwwdir] [www2dir]
   defaults: build/test-disk.img, build/hello.elf, build/args.elf, build/nettest.elf,
-  build/dnstest.elf, build/netlisten.elf, build/httpd.elf, tools/httpd.conf,
-  tools/www, tools/www2
+  build/dnstest.elf, build/netlisten.elf, build/httpd.elf, rootfs/etc/httpd.conf,
+  rootfs/www, rootfs/www2
 Exit code 0 = image written.
 """
 import os
@@ -178,13 +178,13 @@ def main():
     dnstest_path = sys.argv[5] if len(sys.argv) > 5 else "build/dnstest.elf"
     netlisten_path = sys.argv[6] if len(sys.argv) > 6 else "build/netlisten.elf"
     httpd_path = sys.argv[7] if len(sys.argv) > 7 else "build/httpd.elf"
-    httpd_conf_path = sys.argv[8] if len(sys.argv) > 8 else "tools/httpd.conf"
-    www_dir = sys.argv[9] if len(sys.argv) > 9 else "tools/www"
-    www2_dir = sys.argv[10] if len(sys.argv) > 10 else "tools/www2"
+    httpd_conf_path = sys.argv[8] if len(sys.argv) > 8 else "rootfs/etc/httpd.conf"
+    www_dir = sys.argv[9] if len(sys.argv) > 9 else "rootfs/www"
+    www2_dir = sys.argv[10] if len(sys.argv) > 10 else "rootfs/www2"
     for p in (hello_path, args_path, nettest_path, dnstest_path,
               netlisten_path, httpd_path, httpd_conf_path):
         if not os.path.exists(p):
-            print(f"mkferfs: {p} missing — run ./build.sh first")
+            print(f"mkferfs: {p} missing — run ./scripts/build.sh first")
             return 1
     www_files = ["index.html", "style.css", "app.js", "data.json",
                  "hello.txt", "logo.png"]

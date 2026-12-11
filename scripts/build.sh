@@ -1,5 +1,5 @@
 #!/bin/sh
-# build.sh — build the FerOS F2 kernel image (build/feros.elf).
+# scripts/build.sh — build the FerOS F2 kernel image (build/feros.elf).
 #
 #   1. Ferra (v3.1) compiles kernel/main.fer freestanding to GNU asm
 #      (build/kernel.s). Built with --boot multiboot2 so the generated
@@ -28,11 +28,11 @@
 # resolves all three; a genuinely missing symbol fails there
 # instead.
 #
-# Usage: ./build.sh            (from the repo root)
-#        ./build.sh check      (also run the structural checks)
+# Usage: ./scripts/build.sh            (from the repo root)
+#        ./scripts/build.sh check      (also run the structural checks)
 set -e
-cd "$(dirname "$0")"
-FERRA="$HOME/workspace/work/ferra-lang/release/ferra-3.1.0-linux-x86_64"
+cd "$(dirname "$0")/.."
+FERRA="${FERRA:-$HOME/workspace/work/ferra-lang/release/ferra-3.1.0-linux-x86_64}"
 
 mkdir -p build
 set +e
@@ -197,5 +197,5 @@ fi
 echo "built build/httpd.elf (entry $HTTPD_ENTRY)"
 
 if [ "$1" = "check" ]; then
-    ./check.sh
+    ./scripts/check.sh
 fi

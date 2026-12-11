@@ -1,5 +1,5 @@
 #!/bin/sh
-# qemu-test.sh — boot build/feros.elf on QEMU and check the F5 gates.
+# tests/qemu/boot.sh — boot build/feros.elf on QEMU and check the F5 gates.
 #   Gate 1 (serial + self-tests): QEMU prints "Hello, FerOS" (F0
 #     regression), "F1 self-test: 14/14 passed" (F1 regression),
 #     "F2 self-test: 6/6 passed", the interleaved task output
@@ -13,7 +13,7 @@
 #     "f3 user_faults=1 exits a/b/priv/c=0/0/141/0" line, "F4
 #     self-test: 10/10 passed" with "f4 skipped=1" (the live-key
 #     test is a SKIP here — no monitor input is sent; the
-#     qemu-test-f4.sh script sends a key and expects skipped=0),
+#     tests/qemu/f4.sh script sends a key and expects skipped=0),
 #     "blk capacity=16384 sectors" (the 8 MiB virtio-blk drive),
 #     "blk roundtrip OK", "USER DISK OK", "KBD NOKEY" (the
 #     keyboard program's 2 s timeout), "F5 self-test: 12/12 passed"
@@ -25,7 +25,7 @@
 #     (FS lock, argv page, slot reuse), "F7 self-test: 5/5 passed"
 #     with "f7 skipped=1" (the socket test is a SKIP here — no host
 #     listener is running; the strict socket gates live in
-#     qemu-test-f7.sh), "NET SKIP", "net ping gw OK" (the guest
+#     tests/qemu/f7.sh), "NET SKIP", "net ping gw OK" (the guest
 #     ARPs and pings the slirp gateway 10.0.2.2), "shell started" and the
 #     shell banner "FerOS shell (F6)", "F8 self-test: 3/3 passed"
 #     with "f8 skipped=0" (httpd installed on the image, NIC up),
@@ -62,10 +62,10 @@
 #   device (mac 52:54:00:12:34:56), so the F7 self-test can ARP
 #   and ping the slirp gateway; without a NIC the F7 self-test
 #   fails the boot.
-# Usage: ./qemu-test.sh   (needs qemu-system-x86_64 + python3;
-#   run ./build.sh first)
+# Usage: ./tests/qemu/boot.sh   (needs qemu-system-x86_64 + python3;
+#   run ./scripts/build.sh first)
 set -e
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/../.."
 
 QEMU="${QEMU:-qemu-system-x86_64}"
 if ! command -v "$QEMU" >/dev/null 2>&1; then
@@ -81,7 +81,7 @@ fi
 # filesystem with the FHS tree and /bin/hello installed, so the
 # ELF-loader test runs. Recreated on every run, so a previous
 # run's writes cannot leak into the next one (the persistence
-# across reboots is covered by qemu-test-f5.sh instead).
+# across reboots is covered by tests/qemu/f5.sh instead).
 # The image builder takes the remaining programs from their
 # default paths (build/args.elf, build/nettest.elf,
 # build/dnstest.elf, build/netlisten.elf, build/httpd.elf), so the F7 socket
@@ -89,7 +89,7 @@ fi
 python3 tools/mkferfs.py build/test-disk.img build/hello.elf
 
 echo "== Gate 1: serial + F1/F2 self-tests =="
-# Drive QEMU through a Python expect-driver (the qemu-test-f6.sh
+# Drive QEMU through a Python expect-driver (the tests/qemu/f6.sh
 # pattern): wait for the "feros$ " prompt, then send one "halt".
 # A fixed sleep is not robust here — boot to the prompt takes
 # ~13 s wall-clock on a loaded host (the guest itself boots in

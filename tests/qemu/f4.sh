@@ -1,16 +1,16 @@
 #!/bin/sh
-# qemu-test-f4.sh — the F4 gates that need extra QEMU devices:
+# tests/qemu/f4.sh — the F4 gates that need extra QEMU devices:
 #   * a virtio-blk drive (disk probe + kernel/user round-trips)
 #   * the QEMU monitor (sendkey -> PS/2 keyboard live test)
-# The plain qemu-test.sh gate covers the same kernel with no
+# The plain tests/qemu/boot.sh gate covers the same kernel with no
 # monitor input, so the live-key test is a SKIP there (2 s
 # timeout); this script is the one that proves a keypress
 # reaches a user program through the driver. Both scripts
 # expect "F4 self-test: 10/10 passed".
-# Usage: ./qemu-test-f4.sh   (needs qemu-system-x86_64 + python3;
-#   run ./build.sh first)
+# Usage: ./tests/qemu/f4.sh   (needs qemu-system-x86_64 + python3;
+#   run ./scripts/build.sh first)
 set -e
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/../.."
 
 QEMU="${QEMU:-qemu-system-x86_64}"
 if ! command -v "$QEMU" >/dev/null 2>&1; then

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check.sh (python) — structural verification of build/feros.elf (F4).
+"""scripts/check.sh (python) — structural verification of build/feros.elf (F4).
 
 Checks (no execution, no QEMU — the V3.1.md §9.2 structural gate):
   1. ELF64, x86-64, entry == boot_entry symbol, no INTERP.
@@ -36,7 +36,7 @@ Checks (no execution, no QEMU — the V3.1.md §9.2 structural gate):
      VFS open/read/write/mkdir/list, file syscalls, the new
      ring-3 file program), and the hello program image
      (build/hello.elf: single PT_LOAD at 0x2000000).
-Usage: ./check.sh   (from the repo root; build first with ./build.sh)
+Usage: ./scripts/check.sh   (from the repo root; build first with ./scripts/build.sh)
 Exit code 0 = all checks pass.
 """
 import os
@@ -44,6 +44,8 @@ import re
 import struct
 import subprocess
 import sys
+
+os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 ELF = "build/feros.elf"
 
@@ -228,7 +230,7 @@ def main():
     # The hello program image: a single PT_LOAD at the user load
     # base (0x2000000), so the kernel's ELF loader accepts it.
     if not os.path.exists("build/hello.elf"):
-        check("hello.elf exists (run ./build.sh first)", False, "missing")
+        check("hello.elf exists (run ./scripts/build.sh first)", False, "missing")
     else:
         hello = run(["readelf", "-l", "build/hello.elf"])
         check("hello.elf has one PT_LOAD at 0x2000000",
@@ -242,7 +244,7 @@ def main():
     # 10. F6: the args program image: a single PT_LOAD at the user
     # load base (0x2000000), like hello.elf above.
     if not os.path.exists("build/args.elf"):
-        check("args.elf exists (run ./build.sh first)", False, "missing")
+        check("args.elf exists (run ./scripts/build.sh first)", False, "missing")
     else:
         args = run(["readelf", "-l", "build/args.elf"])
         check("args.elf has one PT_LOAD at 0x2000000",
@@ -283,7 +285,7 @@ def main():
     # PT_LOAD at 0x2000000, entry 0x2000000 (like args.elf).
     for prog in ("nettest", "netlisten", "dnstest", "httpd"):
         if not os.path.exists(f"build/{prog}.elf"):
-            check(f"{prog}.elf exists (run ./build.sh first)", False,
+            check(f"{prog}.elf exists (run ./scripts/build.sh first)", False,
                   "missing")
             continue
         hdr = run(["readelf", "-l", f"build/{prog}.elf"])

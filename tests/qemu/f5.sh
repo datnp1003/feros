@@ -1,5 +1,5 @@
 #!/bin/sh
-# qemu-test-f5.sh — the F5 persistence gate: the disk content must
+# tests/qemu/f5.sh — the F5 persistence gate: the disk content must
 # survive a reboot. The disk image is built ONCE with
 # tools/mkferfs.py (FHS tree + /bin/hello), then the kernel boots
 # twice on the SAME image (never rebuilt between boots):
@@ -17,10 +17,10 @@
 # both boots. The two boots run sequentially on one image file;
 # never run them concurrently (QEMU takes a write lock on the
 # image — see F5.md).
-# Usage: ./qemu-test-f5.sh   (needs qemu-system-x86_64 + python3;
-#   run ./build.sh first)
+# Usage: ./tests/qemu/f5.sh   (needs qemu-system-x86_64 + python3;
+#   run ./scripts/build.sh first)
 set -e
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/../.."
 
 QEMU="${QEMU:-qemu-system-x86_64}"
 if ! command -v "$QEMU" >/dev/null 2>&1; then

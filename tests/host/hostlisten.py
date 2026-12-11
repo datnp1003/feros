@@ -9,7 +9,7 @@ Runs for 60 seconds, then exits. Logs every exchange to stdout.
 
 Note: on this host QEMU user networking (slirp) drops guest UDP
 datagrams (see F7.md), so the UDP half is only exercised by the
-socket peer (tools/hostpeer.py); this listener's UDP side exists
+socket peer (tests/host/hostpeer.py); this listener's UDP side exists
 so the slirp gate degrades to a TCP-only check rather than a
 listener error.
 """
