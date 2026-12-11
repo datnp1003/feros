@@ -1,0 +1,116 @@
+// args.fer — FerOS user program: prints its command-line arguments.
+//
+// Run only through the shell's exec syscall (F6): the kernel writes
+// argc/argv into the argv page at 0x2200000 (USER_ARGV_ADDR) before
+// the program starts. Layout: u64 argc at +0, argc u64 pointers at
+// +8, NUL-terminated strings after the pointer array. The program
+// prints one line: "ARGS <argc>: <arg0> <arg1> ...".
+// Built like user/hello.fer (single PT_LOAD at 0x2000000).
+
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+const ARGV_PAGE: usize = 35651584; // 0x2200000: the F6 argv page
+
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+fn sys_write(fd: usize, ptr: usize, len: usize) -> i64 {
+    sys_call(SYS_WRITE, fd, ptr, len)
+}
+
+fn sys_exit(code: usize) -> i64 {
+    sys_call(SYS_EXIT, code, 0, 0)
+}
+
+fn poke(p: usize, i: usize, v: u8) {
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn peek(p: usize) -> u8 {
+    unsafe { (p as *const u8).read() }
+}
+
+fn read_u64(p: usize) -> u64 {
+    unsafe { (p as *const u64).read() }
+}
+
+// Append a decimal u64 to the buffer at pos. Only correct for
+// values below 2^63: u64 / and % emit signed division in Ferra
+// 3.1.0 (F1.md quirk 3), which is exact for small positives.
+fn put_dec(bp: usize, pos0: usize, v0: u64) -> usize {
+    let mut pos = pos0;
+    let mut v = v0;
+    let mut digits: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let dp: usize = unsafe { (&raw const digits[0]) as usize };
+    let mut n: usize = 0;
+    if v == 0 {
+        poke(bp, pos, '0' as u8);
+        return pos + 1;
+    }
+    while v > 0 {
+        let d = (v % 10u64) as u8;
+        poke(dp, n, d);
+        n += 1;
+        v /= 10u64;
+    }
+    while n > 0 {
+        n -= 1;
+        poke(bp, pos, peek(dp + n) + 48u8);
+        pos += 1;
+    }
+    pos
+}
+
+fn main() {
+    let mut buf: [u64; 64] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    let mut argc = read_u64(ARGV_PAGE) as usize;
+    if argc > 8 {
+        argc = 8;
+    }
+    poke(bp, 0, 'A' as u8);
+    poke(bp, 1, 'R' as u8);
+    poke(bp, 2, 'G' as u8);
+    poke(bp, 3, 'S' as u8);
+    poke(bp, 4, ' ' as u8);
+    let mut pos: usize = 5;
+    pos = put_dec(bp, pos, argc as u64);
+    poke(bp, pos, ':' as u8);
+    pos += 1;
+    let mut i: usize = 0;
+    while i < argc {
+        if pos >= 500 {
+            break;
+        }
+        poke(bp, pos, ' ' as u8);
+        pos += 1;
+        let ap = read_u64(ARGV_PAGE + 8 + i * 8) as usize;
+        let mut j: usize = 0;
+        while j < 64 {
+            let b = peek(ap + j);
+            if b == 0u8 {
+                break;
+            }
+            if pos >= 500 {
+                break;
+            }
+            poke(bp, pos, b);
+            pos += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    poke(bp, pos, 13u8);
+    pos += 1;
+    poke(bp, pos, 10u8);
+    pos += 1;
+    sys_write(1, bp, pos);
+    sys_exit(0);
+}

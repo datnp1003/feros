@@ -1,0 +1,187 @@
+// dnstest.fer — FerOS ring-3 DNS diagnostic (F7, temporary).
+//
+// Sends one DNS A query for "example.com" to slirp's built-in
+// DNS proxy at 10.0.2.3:53 over UDP and reports whether any
+// reply arrives. Exit 0 = a reply arrived, 1 = nothing in 5 s.
+// Used to tell whether QEMU user networking forwards guest UDP
+// at all (the 10.0.2.2:9001 UDP exchange is not reaching the
+// host listener on slirp, while the same datagram reaches the
+// socket peer). Messages are built with poke (no string
+// literals in user programs — F3.md D8).
+
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_SLEEP: usize = 5;
+const SYS_SOCKET: usize = 14;
+const SYS_CONNECT: usize = 15;
+const SYS_SEND: usize = 16;
+const SYS_RECV: usize = 17;
+const SYS_SOCK_CLOSE: usize = 20;
+const DNS_IP: usize = 167772675; // 10.0.2.3
+const DNS_PORT: usize = 53;
+
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+fn sys_write(fd: usize, ptr: usize, len: usize) -> i64 {
+    sys_call(SYS_WRITE, fd, ptr, len)
+}
+
+fn sys_exit(code: usize) -> i64 {
+    sys_call(SYS_EXIT, code, 0, 0)
+}
+
+fn sys_sleep(ms: usize) -> i64 {
+    sys_call(SYS_SLEEP, ms, 0, 0)
+}
+
+fn sys_socket(dom: usize, typ: usize, proto: usize) -> i64 {
+    sys_call(SYS_SOCKET, dom, typ, proto)
+}
+
+fn sys_connect(s: usize, ip: usize, port: usize) -> i64 {
+    sys_call(SYS_CONNECT, s, ip, port)
+}
+
+fn sys_send(s: usize, ptr: usize, len: usize) -> i64 {
+    sys_call(SYS_SEND, s, ptr, len)
+}
+
+fn sys_recv(s: usize, ptr: usize, len: usize) -> i64 {
+    sys_call(SYS_RECV, s, ptr, len)
+}
+
+fn sys_sock_close(s: usize) -> i64 {
+    sys_call(SYS_SOCK_CLOSE, s, 0, 0)
+}
+
+fn poke(p: usize, i: usize, v: u8) {
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn print_msg(bp: usize, ok: bool) {
+    if ok {
+        poke(bp, 0, 'D' as u8);
+        poke(bp, 1, 'N' as u8);
+        poke(bp, 2, 'S' as u8);
+        poke(bp, 3, ' ' as u8);
+        poke(bp, 4, 'O' as u8);
+        poke(bp, 5, 'K' as u8);
+    } else {
+        poke(bp, 0, 'D' as u8);
+        poke(bp, 1, 'N' as u8);
+        poke(bp, 2, 'S' as u8);
+        poke(bp, 3, ' ' as u8);
+        poke(bp, 4, 'F' as u8);
+        poke(bp, 5, 'A' as u8);
+        poke(bp, 6, 'I' as u8);
+        poke(bp, 7, 'L' as u8);
+    }
+    let len = if ok { 6usize } else { 8usize };
+    poke(bp, len, 13u8);
+    poke(bp, len + 1, 10u8);
+    sys_write(1, bp, len + 2);
+}
+
+fn main() {
+    let mut buf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    let s = sys_socket(2, 2, 0);
+    if s < 0 {
+        print_msg(bp, false);
+        sys_exit(1);
+    }
+    let si = s as usize;
+    if sys_connect(si, DNS_IP, DNS_PORT) != 0 {
+        let _c = sys_sock_close(si);
+        print_msg(bp, false);
+        sys_exit(1);
+    }
+    // DNS query: ID 0x1234, RD, QDCOUNT 1, "example.com", A, IN.
+    poke(bp, 0, 18u8);
+    poke(bp, 1, 52u8);
+    poke(bp, 2, 1u8);
+    poke(bp, 3, 0u8);
+    poke(bp, 4, 0u8);
+    poke(bp, 5, 1u8);
+    poke(bp, 6, 0u8);
+    poke(bp, 7, 0u8);
+    poke(bp, 8, 0u8);
+    poke(bp, 9, 0u8);
+    poke(bp, 10, 0u8);
+    poke(bp, 11, 0u8);
+    poke(bp, 12, 7u8);
+    poke(bp, 13, 'e' as u8);
+    poke(bp, 14, 'x' as u8);
+    poke(bp, 15, 'a' as u8);
+    poke(bp, 16, 'm' as u8);
+    poke(bp, 17, 'p' as u8);
+    poke(bp, 18, 'l' as u8);
+    poke(bp, 19, 'e' as u8);
+    poke(bp, 20, 3u8);
+    poke(bp, 21, 'c' as u8);
+    poke(bp, 22, 'o' as u8);
+    poke(bp, 23, 'm' as u8);
+    poke(bp, 24, 0u8);
+    poke(bp, 25, 0u8);
+    poke(bp, 26, 1u8);
+    poke(bp, 27, 0u8);
+    poke(bp, 28, 1u8);
+    // Send, retrying while the next hop's MAC is being
+    // resolved (kern_send returns EAGAIN and ARPs; main's
+    // net_poll processes the reply between retries).
+    let mut sent = false;
+    let mut stries: usize = 0;
+    while stries < 20 {
+        if sys_send(si, bp, 29) == 29 {
+            sent = true;
+            break;
+        }
+        stries += 1;
+        sys_sleep(100);
+    }
+    if !sent {
+        let _c = sys_sock_close(si);
+        print_msg(bp, false);
+        sys_exit(1);
+    }
+    poke(bp, 0, 'D' as u8);
+    poke(bp, 1, 'N' as u8);
+    poke(bp, 2, 'S' as u8);
+    poke(bp, 3, ' ' as u8);
+    poke(bp, 4, 'S' as u8);
+    poke(bp, 5, 'E' as u8);
+    poke(bp, 6, 'N' as u8);
+    poke(bp, 7, 'T' as u8);
+    poke(bp, 8, 13u8);
+    poke(bp, 9, 10u8);
+    sys_write(1, bp, 10);
+    let mut got: i64 = -1;
+    let mut tries: usize = 0;
+    while tries < 250 {
+        let r = sys_recv(si, bp, 64);
+        if r > 0 {
+            got = r;
+            break;
+        }
+        if r == 0 {
+            break;
+        }
+        tries += 1;
+        sys_sleep(20);
+    }
+    let ok = got > 0;
+    let _c2 = sys_sock_close(si);
+    print_msg(bp, ok);
+    if ok {
+        sys_exit(0);
+    }
+    sys_exit(1);
+}

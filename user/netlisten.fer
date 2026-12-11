@@ -1,0 +1,218 @@
+// netlisten.fer — FerOS ring-3 TCP listen server (F7).
+//
+// Run by qemu-test-f7.sh (from /bin/netlisten) and from the
+// shell. It is the server half of the F7 listen gate:
+//   listen on 10.0.2.15:9100, print "NET LISTEN READY", accept
+//   one connection, receive "HOST-HELLO" (10 bytes), echo those
+//   exact bytes back, print "NET ECHO OK", exit 0.
+// Exit codes: 0 = the echo exchange passed; 1 = a real failure
+// (accept/recv timed out, or the bytes did not match). Messages
+// are built with poke (no string literals in user programs —
+// F3.md D8).
+
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_SLEEP: usize = 5;
+const SYS_SOCKET: usize = 14;
+const SYS_SEND: usize = 16;
+const SYS_RECV: usize = 17;
+const SYS_LISTEN: usize = 18;
+const SYS_ACCEPT: usize = 19;
+const SYS_SOCK_CLOSE: usize = 20;
+const LISTEN_PORT: usize = 9100;
+const ERR_EAGAIN_NEG: i64 = -11;
+
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+fn sys_write(fd: usize, ptr: usize, len: usize) -> i64 {
+    sys_call(SYS_WRITE, fd, ptr, len)
+}
+
+fn sys_exit(code: usize) -> i64 {
+    sys_call(SYS_EXIT, code, 0, 0)
+}
+
+fn sys_sleep(ms: usize) -> i64 {
+    sys_call(SYS_SLEEP, ms, 0, 0)
+}
+
+fn sys_socket(dom: usize, typ: usize, proto: usize) -> i64 {
+    sys_call(SYS_SOCKET, dom, typ, proto)
+}
+
+fn sys_listen(s: usize, port: usize) -> i64 {
+    sys_call(SYS_LISTEN, s, port, 0)
+}
+
+fn sys_accept(s: usize) -> i64 {
+    sys_call(SYS_ACCEPT, s, 0, 0)
+}
+
+fn sys_send(s: usize, ptr: usize, len: usize) -> i64 {
+    sys_call(SYS_SEND, s, ptr, len)
+}
+
+fn sys_recv(s: usize, ptr: usize, len: usize) -> i64 {
+    sys_call(SYS_RECV, s, ptr, len)
+}
+
+fn sys_sock_close(s: usize) -> i64 {
+    sys_call(SYS_SOCK_CLOSE, s, 0, 0)
+}
+
+fn poke(p: usize, i: usize, v: u8) {
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn peek(p: usize, i: usize) -> u8 {
+    unsafe { (p as *const u8).offset(i as isize).read() }
+}
+
+fn print_ready(bp: usize) {
+    poke(bp, 0, 'N' as u8);
+    poke(bp, 1, 'E' as u8);
+    poke(bp, 2, 'T' as u8);
+    poke(bp, 3, ' ' as u8);
+    poke(bp, 4, 'L' as u8);
+    poke(bp, 5, 'I' as u8);
+    poke(bp, 6, 'S' as u8);
+    poke(bp, 7, 'T' as u8);
+    poke(bp, 8, 'E' as u8);
+    poke(bp, 9, 'N' as u8);
+    poke(bp, 10, ' ' as u8);
+    poke(bp, 11, 'R' as u8);
+    poke(bp, 12, 'E' as u8);
+    poke(bp, 13, 'A' as u8);
+    poke(bp, 14, 'D' as u8);
+    poke(bp, 15, 'Y' as u8);
+    poke(bp, 16, 13u8);
+    poke(bp, 17, 10u8);
+    sys_write(1, bp, 18);
+}
+
+fn print_echo_ok(bp: usize) {
+    poke(bp, 0, 'N' as u8);
+    poke(bp, 1, 'E' as u8);
+    poke(bp, 2, 'T' as u8);
+    poke(bp, 3, ' ' as u8);
+    poke(bp, 4, 'E' as u8);
+    poke(bp, 5, 'C' as u8);
+    poke(bp, 6, 'H' as u8);
+    poke(bp, 7, 'O' as u8);
+    poke(bp, 8, ' ' as u8);
+    poke(bp, 9, 'O' as u8);
+    poke(bp, 10, 'K' as u8);
+    poke(bp, 11, 13u8);
+    poke(bp, 12, 10u8);
+    sys_write(1, bp, 13);
+}
+
+fn print_fail(bp: usize) {
+    poke(bp, 0, 'N' as u8);
+    poke(bp, 1, 'E' as u8);
+    poke(bp, 2, 'T' as u8);
+    poke(bp, 3, ' ' as u8);
+    poke(bp, 4, 'F' as u8);
+    poke(bp, 5, 'A' as u8);
+    poke(bp, 6, 'I' as u8);
+    poke(bp, 7, 'L' as u8);
+    poke(bp, 8, 13u8);
+    poke(bp, 9, 10u8);
+    sys_write(1, bp, 10);
+}
+
+fn buf_eq(a: usize, b: usize, len: usize) -> bool {
+    let mut i: usize = 0;
+    while i < len {
+        if peek(a, i) != peek(b, i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() {
+    let mut buf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    let mut rbuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let rp: usize = unsafe { (&raw const rbuf[0]) as usize };
+
+    let s = sys_socket(2, 1, 0);
+    if s < 0 {
+        print_fail(bp);
+        sys_exit(1);
+    }
+    let si = s as usize;
+    if sys_listen(si, LISTEN_PORT) != 0 {
+        let _c = sys_sock_close(si);
+        print_fail(bp);
+        sys_exit(1);
+    }
+    print_ready(bp);
+    // Accept one connection; the kernel returns EAGAIN while
+    // no handshake has completed, so retry with sleeps.
+    let mut child: i64 = -1;
+    let mut tries: usize = 0;
+    while tries < 600 {
+        let r = sys_accept(si);
+        if r >= 0 {
+            child = r;
+            break;
+        }
+        tries += 1;
+        sys_sleep(100);
+    }
+    if child < 0 {
+        let _c = sys_sock_close(si);
+        print_fail(bp);
+        sys_exit(1);
+    }
+    let ci = child as usize;
+    // Expect exactly "HOST-HELLO" (10 bytes).
+    poke(rp, 0, 'H' as u8);
+    poke(rp, 1, 'O' as u8);
+    poke(rp, 2, 'S' as u8);
+    poke(rp, 3, 'T' as u8);
+    poke(rp, 4, '-' as u8);
+    poke(rp, 5, 'H' as u8);
+    poke(rp, 6, 'E' as u8);
+    poke(rp, 7, 'L' as u8);
+    poke(rp, 8, 'L' as u8);
+    poke(rp, 9, 'O' as u8);
+    let mut got: i64 = -1;
+    tries = 0;
+    while tries < 100 {
+        let r = sys_recv(ci, bp, 32);
+        if r > 0 {
+            got = r;
+            break;
+        }
+        if r == 0 {
+            break;
+        }
+        tries += 1;
+        sys_sleep(20);
+    }
+    // Echo the received bytes back, then check they matched.
+    let echo_ok = got == 10 && buf_eq(bp, rp, 10);
+    if got > 0 {
+        let _sr = sys_send(ci, bp, got as usize);
+    }
+    let _c1 = sys_sock_close(ci);
+    let _c2 = sys_sock_close(si);
+    if !echo_ok {
+        print_fail(bp);
+        sys_exit(1);
+    }
+    print_echo_ok(bp);
+    sys_exit(0);
+}

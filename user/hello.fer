@@ -1,0 +1,66 @@
+// hello.fer — FerOS user program: runs in ring 3 from /bin/hello.
+//
+// Built freestanding with the FerOS user linker script
+// (user/hello.ld): .text at 0x2000000, 64 KiB stack, 1 MiB heap.
+// Loaded by the F5 ELF loader (kernel/main.fer elf_load) and run
+// through the file syscalls + the ELF loader, not by the kernel's
+// built-in test programs. Output is the write syscall only;
+// the message is packed into a stack buffer with poke (Ferra
+// stores [u8; N] elements as 8-byte slots, so a byte-array
+// literal is not a packed buffer — see F3.md D8). main ends with
+// the exit syscall, so it never returns to _start's halt loop.
+
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+
+// The one syscall primitive: `int 0x80` with the number in rax
+// and args in rdi/rsi/rdx; the return value comes back in rax
+// and is moved out through rcx (asm! rejects one register for
+// two operands — F2 quirk 3).
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+fn sys_write(fd: usize, ptr: usize, len: usize) -> i64 {
+    sys_call(SYS_WRITE, fd, ptr, len)
+}
+
+fn sys_exit(code: usize) -> i64 {
+    sys_call(SYS_EXIT, code, 0, 0)
+}
+
+// Write one byte into a user stack buffer.
+fn poke(p: usize, i: usize, v: u8) {
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn main() {
+    let mut buf: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    // "HELLO FROM DISK\r\n" — 17 bytes.
+    poke(bp, 0, 'H' as u8);
+    poke(bp, 1, 'E' as u8);
+    poke(bp, 2, 'L' as u8);
+    poke(bp, 3, 'L' as u8);
+    poke(bp, 4, 'O' as u8);
+    poke(bp, 5, ' ' as u8);
+    poke(bp, 6, 'F' as u8);
+    poke(bp, 7, 'R' as u8);
+    poke(bp, 8, 'O' as u8);
+    poke(bp, 9, 'M' as u8);
+    poke(bp, 10, ' ' as u8);
+    poke(bp, 11, 'D' as u8);
+    poke(bp, 12, 'I' as u8);
+    poke(bp, 13, 'S' as u8);
+    poke(bp, 14, 'K' as u8);
+    poke(bp, 15, 13u8);
+    poke(bp, 16, 10u8);
+    sys_write(1, bp, 17);
+    sys_exit(0);
+}
