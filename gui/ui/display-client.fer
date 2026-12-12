@@ -1,0 +1,214 @@
+// display-client.fer — FerOS display-server protocol client
+// helpers (docs/design/V4.3.md §1, implemented in Phase E).
+// Included by tools/gen-user.py into the desktop and gui-apps
+// programs. Transport: named pipe "display" (V4.3 §1.1 fallback;
+// framing unchanged). One deviation: Welcome carries a trailing
+// u32 shm id so the client can map its framebuffer (V4.3 left
+// the mapping mechanism unspecified). Pixels are XRGB8888 in the
+// shared framebuffer; the control pipe carries geometry, damage
+// and input only.
+//
+// State lives in the scratch buffer (init_scratch first):
+//   +4096 ep, +4104 shm id, +4112 shm VA, +4120 screen w,
+//   +4128 screen h, +4136 window id, +4144 rx length
+//   rx buffer +4352 (1024 bytes), tx buffer +5376 (512 bytes)
+
+fn disp_state(off: usize) -> usize {
+    read_u64(scratch() + 4096 + off) as usize
+}
+
+fn disp_set_state(off: usize, v: usize) {
+    write_u64(scratch() + 4096 + off, v as u64);
+}
+
+fn disp_ep() -> usize { disp_state(0) }
+fn disp_shm_va() -> usize { disp_state(16) }
+fn disp_screen_w() -> usize { disp_state(24) }
+fn disp_screen_h() -> usize { disp_state(32) }
+fn disp_window() -> usize { disp_state(40) }
+
+
+
+
+
+
+// Send one framed message: u32 length (opcode + payload), u8
+// opcode, payload already written at tx+5. Returns 0 or errno.
+fn disp_send(op: usize, payload_len: usize) -> i64 {
+    let tx = scratch() + 5376;
+    put_u32(tx, 0, payload_len + 1);
+    poke(tx, 4, op as u8);
+    pipe_send_all(disp_ep(), tx, payload_len + 5)
+}
+
+fn disp_tx() -> usize {
+    scratch() + 5376 + 5
+}
+
+// Blocking receive of one message into buf (payload at buf+1,
+// opcode at buf). Returns payload length or negative errno/EOF.
+fn disp_recv_blocking(buf: usize) -> i64 {
+    let hdr = scratch() + 5888;
+    let r = pipe_recv_exact(disp_ep(), hdr, 4);
+    if r != 4 {
+        return -1;
+    }
+    let mlen = get_u32(hdr, 0);
+    if mlen == 0 || mlen > 1024 {
+        return -1;
+    }
+    let r2 = pipe_recv_exact(disp_ep(), buf, mlen);
+    let want: i64 = mlen as i64;
+    if r2 != want {
+        return -1;
+    }
+    mlen as i64 - 1
+}
+
+// Connect to the display server, Hello with the desired
+// framebuffer size, map the shared framebuffer from Welcome.
+// Returns 0 on success, negative errno otherwise.
+fn disp_connect(desired_w: usize, desired_h: usize) -> i64 {
+    let mut ep: i64 = -2;
+    let mut tries: usize = 0;
+    while ep < 0 && tries < 500 {
+        ep = pipe_connect("display");
+        if ep < 0 {
+            sleep_ms(20);
+            tries += 1;
+        }
+    }
+    if ep < 0 {
+        print_str("disp: pipe_connect failed ");
+        print_i64(ep);
+        print_str("\r\n");
+        return ep;
+    }
+    disp_set_state(0, ep as usize);
+    disp_set_state(48, 0);
+    let tx = disp_tx();
+    put_u16(tx, 0, 1); // protocol version
+    put_u16(tx, 2, desired_w);
+    put_u16(tx, 4, desired_h);
+    let s = disp_send(1, 6); // Hello
+    if s < 0 {
+        print_str("disp: hello send failed ");
+        print_i64(s);
+        print_str("\r\n");
+        return s;
+    }
+    let buf = scratch() + 6144;
+    let n = disp_recv_blocking(buf);
+    if n < 14 || peek(buf, 0) != 2u8 {
+        print_str("disp: bad welcome n=");
+        print_i64(n);
+        print_str(" op=");
+        print_num(peek(buf, 0) as usize);
+        print_str("\r\n");
+        return -1;
+    }
+    // Welcome: u16 ver, u16 screen w, u16 screen h,
+    // u32 framebuffer bytes, u32 shm id (Phase E extension).
+    disp_set_state(24, get_u16(buf, 3));
+    disp_set_state(32, get_u16(buf, 5));
+    let shm_id = get_u32(buf, 11);
+    disp_set_state(8, shm_id);
+    let va = sys_call(SYS_SHM, 1, shm_id, 0);
+    if va <= 0 {
+        print_str("disp: shm map failed id=");
+        print_num(shm_id);
+        print_str(" err=");
+        print_i64(va);
+        print_str("\r\n");
+        return va;
+    }
+    disp_set_state(16, va as usize);
+    0
+}
+
+// CreateWindow(x, y, w, h, title); waits for WindowCreated.
+// Returns window id or negative errno.
+fn disp_create_window(x: usize, y: usize, w: usize, h: usize, title: &str) -> i64 {
+    let tx = disp_tx();
+    put_u16(tx, 0, x);
+    put_u16(tx, 2, y);
+    put_u16(tx, 4, w);
+    put_u16(tx, 6, h);
+    let tlen = title.len() as usize;
+    put_u16(tx, 8, tlen);
+    let mut i: usize = 0;
+    while i < tlen {
+        poke(tx, 10usize + i, title[i] as u8);
+        i += 1;
+    }
+    let s = disp_send(3, 10usize + tlen);
+    if s < 0 {
+        return s;
+    }
+    let buf = scratch() + 6144;
+    let n = disp_recv_blocking(buf);
+    if n < 12 || peek(buf, 0) != 4u8 {
+        return -1;
+    }
+    // WindowCreated: u32 id, u32 fb offset, u16 w, u16 h.
+    let win = get_u32(buf, 1);
+    disp_set_state(40, win);
+    win as i64
+}
+
+fn disp_damage(win: usize, x: usize, y: usize, w: usize, h: usize) -> i64 {
+    let tx = disp_tx();
+    put_u32(tx, 0, win);
+    put_u16(tx, 4, x);
+    put_u16(tx, 6, y);
+    put_u16(tx, 8, w);
+    put_u16(tx, 10, h);
+    disp_send(6, 12)
+}
+
+// Non-blocking message poll. Returns opcode (>0) with payload at
+// buf+1, 0 when no complete message yet, -1 on EOF/error.
+fn disp_poll(buf: usize) -> i64 {
+    let rx = scratch() + 4352;
+    let mut rxlen = disp_state(48);
+    // Try to top up the rx buffer.
+    if rxlen < 1024 {
+        let n = sys_call(
+            SYS_PIPE,
+            4,
+            disp_ep() | ((1024usize - rxlen) << 8),
+            rx + rxlen,
+        );
+        if n == 0 {
+            return -1; // EOF: display server went away
+        }
+        if n > 0 {
+            rxlen += n as usize;
+            disp_set_state(48, rxlen);
+        }
+    }
+    if rxlen < 5 {
+        return 0;
+    }
+    let mlen = get_u32(rx, 0);
+    if mlen == 0 || mlen > 1024 {
+        return -1;
+    }
+    if rxlen < 4usize + mlen {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < mlen {
+        poke(buf, i, peek(rx, 4usize + i));
+        i += 1;
+    }
+    // Shift the remainder down.
+    let rest = rxlen - (4usize + mlen);
+    i = 0;
+    while i < rest {
+        poke(rx, i, peek(rx, 4usize + mlen + i));
+        i += 1;
+    }
+    disp_set_state(48, rest);
+    peek(buf, 0) as i64
+}

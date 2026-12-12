@@ -1,0 +1,2420 @@
+// desktop — the FerOS Desktop shell client (Desktop UI round).
+// Implements docs/DESKTOP-UI.md on the Phase E stack: sign-in
+// panel with real SYS_AUTH authentication and privilege drop,
+// taskbar + Ferra launcher, and Files / Terminal / Settings app
+// windows with a modal error dialog. Controls are immediate-mode
+// (hover / disabled / keyboard focus / masked input live here,
+// not in the vendored ui toolkit, which supplies fb/font/theme
+// primitives). One app window is visible at a time; hidden apps
+// keep their state. The Terminal is a real /bin/sh session over
+// a named pipe (SYS_STDIO_PIPE), Files browses the VFS as the
+// signed-in user, Settings shows real system values read-only.
+//
+// All shell state lives in one heap arena (byte offsets below);
+// stack arrays alias locals under the Ferra compiler, and the
+// prelude scratch page is shared with the display client.
+
+// Arena field indices (u64 words at arena + idx*8).
+const F_SCREEN: usize = 0; // 0 sign-in, 1 desktop, 2 setup
+const F_FOCUS: usize = 1;
+const F_HOVER: usize = 2;
+const F_PRESSED: usize = 3;
+const F_SIGN_STATUS: usize = 4; // 0 none 1 empty 2 failed 3 signing in
+const F_UID: usize = 5;
+const F_GID: usize = 6;
+const F_LAUNCHER: usize = 7;
+const F_ACTIVE_APP: usize = 8; // 0 none 1 files 2 terminal 3 settings
+const F_OPEN_MASK: usize = 9; // bit app-1
+const F_MODAL: usize = 10;
+const F_MODAL_RETURN: usize = 11;
+const F_WIN_X: usize = 13;
+const F_WIN_Y: usize = 14;
+const F_DRAG: usize = 15; // 0 none 1 window 2 term scroll 3 files scroll
+const F_DRAG_DX: usize = 16;
+const F_DRAG_DY: usize = 17;
+const F_TERM_STATE: usize = 20; // 0 off 1 starting 2 ready 3 unavailable
+const F_TERM_EP: usize = 21; // endpoint + 1
+const F_TERM_LISTEN: usize = 22; // endpoint + 1
+const F_TERM_LINES: usize = 24;
+const F_TERM_SCROLL: usize = 25; // first visible line
+const F_TERM_COL: usize = 26;
+const F_TERM_FOLLOW: usize = 27;
+const F_FILES_STATE: usize = 28; // 0 idle 1 loading 2 ready 3 empty 4 error
+const F_FILES_COUNT: usize = 29;
+const F_FILES_SEL: usize = 30;
+const F_FILES_SCROLL: usize = 31;
+const F_FILES_NAV: usize = 32;
+const F_SET_CAT: usize = 33;
+const F_SET_STATE: usize = 34; // 0 loading 1 ready 2 unavailable
+const F_CLOCK_SEC: usize = 35;
+const F_CLICK_TICK: usize = 39;
+const F_CLICK_ID: usize = 40;
+const F_TERM_TASK: usize = 41;
+const F_DIRTY_X: usize = 42;
+const F_DIRTY_Y: usize = 43;
+const F_DIRTY_W: usize = 44;
+const F_DIRTY_H: usize = 45;
+const F_LAST_SCREEN: usize = 46;
+const F_FORCE: usize = 49; // repaint regions, ignore dirty rect
+const F_WALL_OK: usize = 50;
+const F_ICON_MASK: usize = 51; // bit per icon slot loaded
+const F_SETUP_STEP: usize = 52; // wizard step 0 root, 1 user, 2 system
+const F_SETUP_ERR: usize = 53; // status/error message index
+const F_SETUP_NET: usize = 54; // 0 DHCP, 1 static
+const F_SETUP_WALL: usize = 55; // 0 waves wallpaper, 1 flat navy
+const F_SETUP_POLL: usize = 56; // tick of last external-completion poll
+const F_SETUP_BUSY: usize = 57; // 1 while applying (controls disabled)
+
+// Arena text buffers (byte offsets).
+const B_USERNAME: usize = 4096; // 128
+const B_PASSWORD: usize = 4224; // 128, zeroed after every attempt
+const B_TERM_INPUT: usize = 4352; // 256
+const B_FILES_PATH: usize = 4608; // 256 (editable)
+const B_FILES_DIR: usize = 4864; // 256 (current directory)
+const B_HOME: usize = 5120; // 256
+const B_USER: usize = 5376; // 64 (signed-in name)
+const B_LINE: usize = 5440; // 512 scratch line
+const B_LIST_RAW: usize = 8192; // 8192 SYS_LIST output
+const B_ENTRIES: usize = 16384; // 128 * 80: name[64] type size
+const B_TERM_LINES: usize = 26624; // 200 * 96 scrollback
+const B_TERM_CUR: usize = 45824; // 96 current partial line
+const B_SET_LINES: usize = 46080; // 16 * 96
+const B_TEMP: usize = 47616; // 4096 file/stat/netcfg scratch
+const B_EXEC: usize = 51712; // 512 argv block + strings
+// First-time setup wizard buffers (free arena before B_WALL).
+const B_SU_ROOTPASS: usize = 53248; // 128, zeroed after apply
+const B_SU_ROOTCONF: usize = 53376; // 128
+const B_SU_USERPASS: usize = 53504; // 128, zeroed after apply
+const B_SU_USERCONF: usize = 53632; // 128
+const B_SU_HOSTNAME: usize = 53760; // 64
+const B_SU_IP: usize = 53824; // 32
+const B_SU_MASK: usize = 53856; // 32
+const B_SU_GW: usize = 53888; // 32
+const B_SU_DNS: usize = 53920; // 32
+const B_SU_WORK: usize = 54272; // 4096 setup-core scratch
+// Asset pixels decoded at startup (arena is ~3.3 MiB):
+const B_WALL: usize = 65536; // 1024*768 u32 wallpaper
+const B_ICONS: usize = 3211264; // 16 slots * 16*16 u32
+const B_ICON32: usize = 3227648; // 32*32 u32 sign-in logo
+const B_INTER: usize = 3231744; // Inter atlas arena, INTER_ARENA_BYTES (134615)
+const IC_FEROS: usize = 0;
+const IC_FILES: usize = 1;
+const IC_TERM: usize = 2;
+const IC_SET: usize = 3;
+const IC_FOLDER: usize = 4;
+const IC_TEXT: usize = 5;
+const IC_EXEC: usize = 6;
+const IC_ERROR: usize = 7;
+const IC_USER: usize = 8;
+const IC_CLOSE: usize = 9;
+const IC_DRIVE: usize = 10;
+
+// Control ids.
+const C_USERNAME: usize = 1;
+const C_PASSWORD: usize = 2;
+const C_SIGNIN: usize = 3;
+const C_FERRA: usize = 10;
+const C_TASK_FILES: usize = 11;
+const C_TASK_TERM: usize = 12;
+const C_TASK_SET: usize = 13;
+const C_LAUNCH_FILES: usize = 14;
+const C_LAUNCH_TERM: usize = 15;
+const C_LAUNCH_SET: usize = 16;
+const C_CLOSE: usize = 20;
+const C_TERM_OUT: usize = 21;
+const C_TERM_IN: usize = 22;
+const C_FILES_PATH: usize = 30;
+const C_FILES_OPEN: usize = 31;
+const C_FILES_NAV: usize = 32;
+const C_FILES_LIST: usize = 33;
+const C_SET_CATS: usize = 34;
+const C_MODAL_OK: usize = 40;
+const C_MODAL_CLOSE: usize = 41;
+const C_SU_ROOTPASS: usize = 50;
+const C_SU_ROOTCONF: usize = 51;
+const C_SU_USERNAME: usize = 52;
+const C_SU_USERPASS: usize = 53;
+const C_SU_USERCONF: usize = 54;
+const C_SU_HOSTNAME: usize = 55;
+const C_SU_NET: usize = 56;
+const C_SU_IP: usize = 57;
+const C_SU_MASK: usize = 58;
+const C_SU_GW: usize = 59;
+const C_SU_DNS: usize = 60;
+const C_SU_WALL: usize = 61;
+const C_SU_BACK: usize = 62;
+const C_SU_NEXT: usize = 63;
+
+fn fg(a: usize, idx: usize) -> usize {
+    read_u64(a + idx * 8) as usize
+}
+
+fn fs(a: usize, idx: usize, v: usize) {
+    write_u64(a + idx * 8, v as u64);
+}
+
+fn present(fb: &Fb, win: usize) {
+    let shm = disp_shm_va();
+    let total = (fb.w * fb.h) as usize;
+    let mut i: usize = 0;
+    while i + 1 < total {
+        let pair = (fb.px[i as i32] as u64)
+            | ((fb.px[(i + 1) as i32] as u64) << 32);
+        write_u64(shm + i * 4, pair);
+        i += 2;
+    }
+    if i < total {
+        write_u32(shm + i * 4, fb.px[i as i32]);
+    }
+    let _d = disp_damage(win, 0, 0, 1024, 768);
+}
+
+// Damage-rect present: copy only the rect into shm and report
+// it; the display server composites/flushes just that region.
+// Full-screen present per keystroke costs ~2 s under TCG.
+fn present_rect(fb: &Fb, win: usize, x: usize, y: usize, w: usize, h: usize) {
+    let shm = disp_shm_va();
+    let mut yy: usize = 0;
+    while yy < h {
+        let row = (y + yy) * 1024 + x;
+        let mut xx: usize = 0;
+        if x % 2 == 0 {
+            while xx + 1 < w {
+                let pair = (fb.px[(row + xx) as i32] as u64)
+                    | ((fb.px[(row + xx + 1) as i32] as u64) << 32);
+                write_u64(shm + (row + xx) * 4, pair);
+                xx += 2;
+            }
+        }
+        while xx < w {
+            write_u32(shm + (row + xx) * 4, fb.px[(row + xx) as i32]);
+            xx += 1;
+        }
+        yy += 1;
+    }
+    let _d = disp_damage(win, x, y, w, h);
+}
+
+fn mark_dirty(a: usize, x: usize, y: usize, w: usize, h: usize) {
+    if fg(a, F_DIRTY_W) == 0 {
+        fs(a, F_DIRTY_X, x);
+        fs(a, F_DIRTY_Y, y);
+        fs(a, F_DIRTY_W, w);
+        fs(a, F_DIRTY_H, h);
+        return;
+    }
+    let x0 = if x < fg(a, F_DIRTY_X) { x } else { fg(a, F_DIRTY_X) };
+    let y0 = if y < fg(a, F_DIRTY_Y) { y } else { fg(a, F_DIRTY_Y) };
+    let x1a = x + w;
+    let x1b = fg(a, F_DIRTY_X) + fg(a, F_DIRTY_W);
+    let x1 = if x1a > x1b { x1a } else { x1b };
+    let y1a = y + h;
+    let y1b = fg(a, F_DIRTY_Y) + fg(a, F_DIRTY_H);
+    let y1 = if y1a > y1b { y1a } else { y1b };
+    fs(a, F_DIRTY_X, x0);
+    fs(a, F_DIRTY_Y, y0);
+    fs(a, F_DIRTY_W, x1 - x0);
+    fs(a, F_DIRTY_H, y1 - y0);
+}
+
+fn mark_dirty_ctrl(a: usize, id: usize) {
+    let r = ctrl_rect(a, id);
+    if r != 0 {
+        mark_dirty(
+            a,
+            rect_x(r) as usize,
+            rect_y(r) as usize,
+            rect_w(r) as usize,
+            rect_h(r) as usize,
+        );
+    }
+}
+
+fn clear_dirty(a: usize) {
+    fs(a, F_DIRTY_W, 0);
+    fs(a, F_DIRTY_H, 0);
+}
+
+// Present the dirty rect if set, else the regions that can
+// change on a click (panel / app window / launcher / taskbar).
+fn present_regions(a: usize, fb: &Fb, win: usize) {
+    if fg(a, F_FORCE) == 1 {
+        fs(a, F_FORCE, 0);
+        clear_dirty(a);
+    } else if fg(a, F_DIRTY_W) != 0 {
+        present_rect(
+            fb,
+            win,
+            fg(a, F_DIRTY_X),
+            fg(a, F_DIRTY_Y),
+            fg(a, F_DIRTY_W),
+            fg(a, F_DIRTY_H),
+        );
+        clear_dirty(a);
+        return;
+    }
+    if fg(a, F_SCREEN) == 0 {
+        present_rect(fb, win, 320, 204, 384, 344);
+        return;
+    }
+    if fg(a, F_SCREEN) == 2 {
+        present_rect(fb, win, 262, 84, 500, 600);
+        return;
+    }
+    // Window area always (erases a just-closed app too).
+    present_rect(fb, win, fg(a, F_WIN_X), fg(a, F_WIN_Y), 784, 560);
+    if fg(a, F_MODAL) == 1 {
+        present_rect(fb, win, 312, 260, 400, 208);
+    }
+    present_rect(fb, win, 0, 664, 1024, 104);
+}
+
+// ---- text helpers over arena buffers ----
+
+fn put_num(p: usize, off: usize, n: usize) -> usize {
+    if n == 0 {
+        poke(p, off, 48u8);
+        poke(p, off + 1, 0u8);
+        return off + 1;
+    }
+    let mut digits: usize = 0;
+    let mut t = n;
+    while t > 0 {
+        digits += 1;
+        t /= 10;
+    }
+    let mut i = digits;
+    t = n;
+    while i > 0 {
+        i -= 1;
+        poke(p, off + i, (48usize + t % 10) as u8);
+        t /= 10;
+    }
+    poke(p, off + digits, 0u8);
+    off + digits
+}
+
+fn put_2digit(p: usize, off: usize, n: usize) -> usize {
+    poke(p, off, (48usize + (n / 10) % 10) as u8);
+    poke(p, off + 1, (48usize + n % 10) as u8);
+    poke(p, off + 2, 0u8);
+    off + 2
+}
+
+// Draw a NUL-terminated arena buffer in Inter, clipped to a
+// pixel budget (max_w).  scale: 1 body, 2 big-semibold,
+// 3 body-semibold.  y keeps the old 8px-font top convention.
+fn draw_buf(
+    fb: &mut Fb,
+    font: &InterFonts,
+    x: i32,
+    y: i32,
+    p: usize,
+    max_w: i32,
+    fg_col: u32,
+    scale: i32,
+) {
+    let size = if scale == 2 {
+        INTER_BIG_SEMI
+    } else if scale == 3 {
+        INTER_BODY_SEMI
+    } else {
+        INTER_BODY
+    };
+    let dy = if scale == 2 { y - 5 } else { y - 3 };
+    let _w = inter_buf_text(
+        &mut *fb, font, size, x, dy, p, fg_col, false, max_w,
+    );
+}
+
+// Terminal output/scrollback keeps the 8x8 monospace bitmap
+// font (documented in docs/DESKTOP-UI.md): fixed columns matter
+// more than proportional text there.
+fn draw_buf_mono(
+    fb: &mut Fb,
+    font: &InterFonts,
+    x: i32,
+    y: i32,
+    p: usize,
+    max_chars: usize,
+    fg_col: u32,
+) {
+    let mut i: usize = 0;
+    while i < max_chars {
+        let b = peek(p, i);
+        if b == 0u8 {
+            break;
+        }
+        let mut code = b as i32;
+        if code < 32 || code > 126 {
+            code = 63;
+        }
+        let base = (code - 32) * 8;
+        let gx = x + (i as i32) * 8;
+        let mut row: i32 = 0;
+        while row < 8 {
+            let bits = font.mono.data[base + row] as i32;
+            let mut col: i32 = 0;
+            while col < 8 {
+                if (bits >> (7 - col)) & 1 == 1 {
+                    fb_fill_rect(
+                        &mut *fb,
+                        gx + col,
+                        y + row,
+                        1,
+                        1,
+                        fg_col,
+                    );
+                }
+                col += 1;
+            }
+            row += 1;
+        }
+        i += 1;
+    }
+}
+
+fn edit_key(p: usize, max: usize, key: usize) -> bool {
+    let len = buf_len(p);
+    if key == 8 || key == 127 {
+        if len > 0 {
+            // Delete a whole UTF-8 character, not one byte of it
+            // (buffers can hold Vietnamese text from filenames or
+            // prefill even though typing is ASCII-only for now).
+            let back = inter_utf8_prev_len(p, len);
+            poke(p, len - back, 0u8);
+            return true;
+        }
+        return false;
+    }
+    if key >= 32 && key < 127 && len + 1 < max {
+        poke(p, len, key as u8);
+        poke(p, len + 1, 0u8);
+        return true;
+    }
+    false
+}
+
+fn zero_buf(p: usize, n: usize) {
+    let mut i: usize = 0;
+    while i < n {
+        poke(p, i, 0u8);
+        i += 1;
+    }
+}
+
+// ---- control geometry ----
+
+// Packed rect: x | y<<16 | w<<32 | h<<48 (0 = not present).
+fn pack_rect(x: usize, y: usize, w: usize, h: usize) -> usize {
+    x | (y << 16) | (w << 32) | (h << 48)
+}
+
+fn rect_x(r: usize) -> i32 {
+    (r & 65535) as i32
+}
+fn rect_y(r: usize) -> i32 {
+    ((r >> 16) & 65535) as i32
+}
+fn rect_w(r: usize) -> i32 {
+    ((r >> 32) & 65535) as i32
+}
+fn rect_h(r: usize) -> i32 {
+    ((r >> 48) & 65535) as i32
+}
+
+fn win_x(a: usize) -> i32 {
+    fg(a, F_WIN_X) as i32
+}
+fn win_y(a: usize) -> i32 {
+    fg(a, F_WIN_Y) as i32
+}
+
+fn ctrl_rect(a: usize, id: usize) -> usize {
+    let wx = fg(a, F_WIN_X);
+    let wy = fg(a, F_WIN_Y);
+    if fg(a, F_SCREEN) == 0 {
+        if id == C_USERNAME {
+            return pack_rect(344, 332, 336, 24);
+        }
+        if id == C_PASSWORD {
+            return pack_rect(344, 396, 336, 24);
+        }
+        if id == C_SIGNIN {
+            return pack_rect(344, 448, 336, 36);
+        }
+        return 0;
+    }
+    if fg(a, F_SCREEN) == 2 {
+        // Setup panel (262,84,500,600); content x=286 w=452.
+        if id == C_SU_BACK {
+            return pack_rect(286, 620, 216, 36);
+        }
+        if id == C_SU_NEXT {
+            return pack_rect(522, 620, 216, 36);
+        }
+        let step = fg(a, F_SETUP_STEP);
+        if step == 0 {
+            if id == C_SU_ROOTPASS {
+                return pack_rect(286, 194, 452, 24);
+            }
+            if id == C_SU_ROOTCONF {
+                return pack_rect(286, 264, 452, 24);
+            }
+        } else if step == 1 {
+            if id == C_SU_USERNAME {
+                return pack_rect(286, 194, 452, 24);
+            }
+            if id == C_SU_USERPASS {
+                return pack_rect(286, 264, 452, 24);
+            }
+            if id == C_SU_USERCONF {
+                return pack_rect(286, 334, 452, 24);
+            }
+        } else {
+            if id == C_SU_HOSTNAME {
+                return pack_rect(286, 192, 452, 24);
+            }
+            if id == C_SU_NET {
+                return pack_rect(286, 248, 452, 32);
+            }
+            if fg(a, F_SETUP_NET) == 1 {
+                if id == C_SU_IP {
+                    return pack_rect(286, 306, 452, 24);
+                }
+                if id == C_SU_MASK {
+                    return pack_rect(286, 362, 452, 24);
+                }
+                if id == C_SU_GW {
+                    return pack_rect(286, 418, 452, 24);
+                }
+                if id == C_SU_DNS {
+                    return pack_rect(286, 474, 452, 24);
+                }
+            }
+            if id == C_SU_WALL {
+                return pack_rect(286, 532, 452, 32);
+            }
+        }
+        return 0;
+    }
+    if fg(a, F_MODAL) == 1 {
+        if id == C_MODAL_OK {
+            return pack_rect(560, 400, 128, 36);
+        }
+        if id == C_MODAL_CLOSE {
+            return pack_rect(688, 265, 18, 18);
+        }
+        return 0;
+    }
+    if id == C_FERRA {
+        return pack_rect(8, 734, 120, 28);
+    }
+    if id == C_TASK_FILES && fg(a, F_OPEN_MASK) & 1 != 0 {
+        return pack_rect(136, 734, 180, 28);
+    }
+    if id == C_TASK_TERM && fg(a, F_OPEN_MASK) & 2 != 0 {
+        return pack_rect(324, 734, 180, 28);
+    }
+    if id == C_TASK_SET && fg(a, F_OPEN_MASK) & 4 != 0 {
+        return pack_rect(512, 734, 180, 28);
+    }
+    if fg(a, F_LAUNCHER) == 1 {
+        if id == C_LAUNCH_FILES {
+            return pack_rect(8, 664, 220, 20);
+        }
+        if id == C_LAUNCH_TERM {
+            return pack_rect(8, 684, 220, 20);
+        }
+        if id == C_LAUNCH_SET {
+            return pack_rect(8, 704, 220, 20);
+        }
+    }
+    let app = fg(a, F_ACTIVE_APP);
+    if app == 0 {
+        return 0;
+    }
+    if id == C_CLOSE {
+        return pack_rect(wx + 760, wy + 5, 18, 18);
+    }
+    if app == 2 {
+        if id == C_TERM_OUT {
+            return pack_rect(wx + 16, wy + 44, 752, 460);
+        }
+        if id == C_TERM_IN {
+            return pack_rect(wx + 16, wy + 512, 752, 24);
+        }
+    }
+    if app == 1 {
+        if id == C_FILES_PATH {
+            return pack_rect(wx + 96, wy + 36, 536, 24);
+        }
+        if id == C_FILES_OPEN {
+            return pack_rect(wx + 648, wy + 36, 120, 24);
+        }
+        if id == C_FILES_NAV {
+            return pack_rect(wx + 16, wy + 76, 160, 452);
+        }
+        if id == C_FILES_LIST {
+            return pack_rect(wx + 192, wy + 100, 576, 392);
+        }
+    }
+    if app == 3 && id == C_SET_CATS {
+        return pack_rect(wx + 16, wy + 44, 176, 460);
+    }
+    0
+}
+
+fn in_rect(r: usize, x: i32, y: i32) -> bool {
+    r != 0
+        && x >= rect_x(r)
+        && x < rect_x(r) + rect_w(r)
+        && y >= rect_y(r)
+        && y < rect_y(r) + rect_h(r)
+}
+
+// Topmost-first hit test. 99 = app window body/title.
+fn hit_test(a: usize, x: i32, y: i32) -> usize {
+    if fg(a, F_SCREEN) == 2 {
+        let ids: [usize; 14] = [
+            C_SU_NEXT, C_SU_BACK, C_SU_WALL, C_SU_DNS, C_SU_GW,
+            C_SU_MASK, C_SU_IP, C_SU_NET, C_SU_HOSTNAME,
+            C_SU_USERCONF, C_SU_USERPASS, C_SU_USERNAME,
+            C_SU_ROOTCONF, C_SU_ROOTPASS,
+        ];
+        let mut i: usize = 0;
+        while i < 14 {
+            if in_rect(ctrl_rect(a, ids[i]), x, y) {
+                return ids[i];
+            }
+            i += 1;
+        }
+        return 0;
+    }
+    if fg(a, F_SCREEN) == 0 {
+        let ids: [usize; 3] = [C_SIGNIN, C_PASSWORD, C_USERNAME];
+        let mut i: usize = 0;
+        while i < 3 {
+            if in_rect(ctrl_rect(a, ids[i]), x, y) {
+                return ids[i];
+            }
+            i += 1;
+        }
+        return 0;
+    }
+    if fg(a, F_MODAL) == 1 {
+        if in_rect(ctrl_rect(a, C_MODAL_OK), x, y) {
+            return C_MODAL_OK;
+        }
+        if in_rect(ctrl_rect(a, C_MODAL_CLOSE), x, y) {
+            return C_MODAL_CLOSE;
+        }
+        return 0;
+    }
+    if fg(a, F_LAUNCHER) == 1 {
+        let ids: [usize; 3] = [C_LAUNCH_FILES, C_LAUNCH_TERM, C_LAUNCH_SET];
+        let mut i: usize = 0;
+        while i < 3 {
+            if in_rect(ctrl_rect(a, ids[i]), x, y) {
+                return ids[i];
+            }
+            i += 1;
+        }
+    }
+    let app = fg(a, F_ACTIVE_APP);
+    if app != 0 {
+        let mut ids: [usize; 6] = [0, 0, 0, 0, 0, 0];
+        ids[0] = C_CLOSE;
+        if app == 1 {
+            ids[1] = C_FILES_OPEN;
+            ids[2] = C_FILES_PATH;
+            ids[3] = C_FILES_LIST;
+            ids[4] = C_FILES_NAV;
+        } else if app == 2 {
+            ids[1] = C_TERM_IN;
+            ids[2] = C_TERM_OUT;
+        } else {
+            ids[1] = C_SET_CATS;
+        }
+        let mut i: usize = 0;
+        while i < 6 {
+            if ids[i] != 0 && in_rect(ctrl_rect(a, ids[i]), x, y) {
+                return ids[i];
+            }
+            i += 1;
+        }
+        if x >= win_x(a) && x < win_x(a) + 784 && y >= win_y(a)
+            && y < win_y(a) + 560
+        {
+            return 99;
+        }
+    }
+    let ids: [usize; 4] = [C_FERRA, C_TASK_FILES, C_TASK_TERM, C_TASK_SET];
+    let mut i: usize = 0;
+    while i < 4 {
+        if in_rect(ctrl_rect(a, ids[i]), x, y) {
+            return ids[i];
+        }
+        i += 1;
+    }
+    0
+}
+
+fn ctrl_disabled(a: usize, id: usize) -> bool {
+    if id == C_SIGNIN && fg(a, F_SIGN_STATUS) == 3 {
+        return true;
+    }
+    if fg(a, F_SCREEN) == 2 && fg(a, F_SETUP_BUSY) == 1 {
+        return true;
+    }
+    id == C_SU_BACK && fg(a, F_SETUP_STEP) == 0
+}
+
+fn focus_at(a: usize, idx: usize) -> usize {
+    let mut ids: [usize; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut n: usize = 0;
+    if fg(a, F_SCREEN) == 2 {
+        let step = fg(a, F_SETUP_STEP);
+        if step == 0 {
+            ids[0] = C_SU_ROOTPASS;
+            ids[1] = C_SU_ROOTCONF;
+            n = 2;
+        } else if step == 1 {
+            ids[0] = C_SU_USERNAME;
+            ids[1] = C_SU_USERPASS;
+            ids[2] = C_SU_USERCONF;
+            n = 3;
+        } else {
+            ids[n] = C_SU_HOSTNAME;
+            n += 1;
+            ids[n] = C_SU_NET;
+            n += 1;
+            if fg(a, F_SETUP_NET) == 1 {
+                ids[n] = C_SU_IP;
+                ids[n + 1] = C_SU_MASK;
+                ids[n + 2] = C_SU_GW;
+                ids[n + 3] = C_SU_DNS;
+                n += 4;
+            }
+            ids[n] = C_SU_WALL;
+            n += 1;
+        }
+        ids[n] = C_SU_BACK;
+        ids[n + 1] = C_SU_NEXT;
+        n += 2;
+    } else if fg(a, F_SCREEN) == 0 {
+        ids[0] = C_USERNAME;
+        ids[1] = C_PASSWORD;
+        ids[2] = C_SIGNIN;
+        n = 3;
+    } else if fg(a, F_MODAL) == 1 {
+        ids[0] = C_MODAL_OK;
+        n = 1;
+    } else {
+        ids[n] = C_FERRA;
+        n += 1;
+        if fg(a, F_LAUNCHER) == 1 {
+            ids[n] = C_LAUNCH_FILES;
+            ids[n + 1] = C_LAUNCH_TERM;
+            ids[n + 2] = C_LAUNCH_SET;
+            n += 3;
+        }
+        let app = fg(a, F_ACTIVE_APP);
+        if app == 1 {
+            ids[n] = C_FILES_PATH;
+            ids[n + 1] = C_FILES_OPEN;
+            ids[n + 2] = C_FILES_NAV;
+            ids[n + 3] = C_FILES_LIST;
+            n += 4;
+        } else if app == 2 {
+            ids[n] = C_TERM_IN;
+            ids[n + 1] = C_TERM_OUT;
+            n += 2;
+        } else if app == 3 {
+            ids[n] = C_SET_CATS;
+            n += 1;
+        }
+        if app != 0 {
+            ids[n] = C_CLOSE;
+            n += 1;
+        }
+    }
+    if idx < n {
+        ids[idx]
+    } else {
+        0
+    }
+}
+
+fn focus_count(a: usize) -> usize {
+    let mut n: usize = 0;
+    while focus_at(a, n) != 0 {
+        n += 1;
+    }
+    n
+}
+
+fn focus_move(a: usize, dir: i32) {
+    let n = focus_count(a);
+    if n == 0 {
+        return;
+    }
+    let cur = fg(a, F_FOCUS);
+    let mut idx: i32 = -1;
+    let mut i: usize = 0;
+    while i < n {
+        if focus_at(a, i) == cur {
+            idx = i as i32;
+        }
+        i += 1;
+    }
+    let mut step: i32 = 0;
+    while step < n as i32 {
+        idx += dir;
+        if idx < 0 {
+            idx = (n as i32) - 1;
+        }
+        if idx >= n as i32 {
+            idx = 0;
+        }
+        let id = focus_at(a, idx as usize);
+        if !ctrl_disabled(a, id) {
+            fs(a, F_FOCUS, id);
+            return;
+        }
+        step += 1;
+    }
+}
+
+// ---- sign-in ----
+
+fn lookup_home(a: usize) {
+    // Default home, refined from /etc/passwd when readable.
+    let home = a + B_HOME;
+    let mut off = buf_put_str(home, 0, "/home/");
+    off = buf_put_buf(
+        home,
+        off,
+        a + B_USERNAME,
+        buf_len(a + B_USERNAME),
+    );
+    let n = read_file("/etc/passwd", a + B_TEMP, 4096);
+    if n <= 0 {
+        return;
+    }
+    poke(a + B_TEMP, n as usize, 0u8);
+    let ulen = buf_len(a + B_USERNAME);
+    let mut i: usize = 0;
+    while i < n as usize {
+        // Line start: compare name field.
+        let mut j: usize = 0;
+        while i + j < n as usize && peek(a + B_TEMP, i + j) != 58u8
+            && peek(a + B_TEMP, i + j) != 10u8
+        {
+            j += 1;
+        }
+        let mut match_name = j == ulen;
+        if match_name {
+            let mut k: usize = 0;
+            while k < ulen {
+                if peek(a + B_TEMP, i + k) != peek(a + B_USERNAME, k) {
+                    match_name = false;
+                }
+                k += 1;
+            }
+        }
+        if match_name {
+            // Skip 4 fields to home.
+            let mut pos = i;
+            let mut fields: usize = 0;
+            while pos < n as usize && fields < 4 {
+                if peek(a + B_TEMP, pos) == 58u8 {
+                    fields += 1;
+                }
+                pos += 1;
+            }
+            let mut h: usize = 0;
+            while pos + h < n as usize
+                && peek(a + B_TEMP, pos + h) != 58u8
+                && peek(a + B_TEMP, pos + h) != 10u8
+                && h < 200
+            {
+                poke(home, h, peek(a + B_TEMP, pos + h));
+                h += 1;
+            }
+            poke(home, h, 0u8);
+            return;
+        }
+        while i < n as usize && peek(a + B_TEMP, i) != 10u8 {
+            i += 1;
+        }
+        i += 1;
+    }
+}
+
+fn sign_in_submit(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    win: usize,
+) {
+    if fg(a, F_SIGN_STATUS) == 3 {
+        return; // already authenticating; button disabled
+    }
+    if buf_len(a + B_USERNAME) == 0 || buf_len(a + B_PASSWORD) == 0 {
+        fs(a, F_SIGN_STATUS, 1);
+        return;
+    }
+    fs(a, F_SIGN_STATUS, 3);
+    draw_all(a, &mut *fb, font, theme);
+    present_regions(a, &*fb, win);
+    // Kernel verifies against /etc/shadow; we never read it.
+    let mut r = sys_call(SYS_AUTH, a + B_USERNAME, a + B_PASSWORD, 0);
+    let mut tries: usize = 0;
+    while r == -11 && tries < 100 {
+        sleep_ms(50);
+        r = sys_call(SYS_AUTH, a + B_USERNAME, a + B_PASSWORD, 0);
+        tries += 1;
+    }
+    zero_buf(a + B_PASSWORD, 128);
+    if r < 0 {
+        fs(a, F_SIGN_STATUS, 2);
+        fs(a, F_FOCUS, C_PASSWORD);
+        print_str("desktop: sign-in failed\r\n");
+        return;
+    }
+    let uid = (r as usize) & 4294967295;
+    let gid = (r as usize) >> 32;
+    // Drop privileges like /bin/login: from here Files, Terminal
+    // and Settings run as this user. Cannot be undone in-process.
+    let sr = sys_call(SYS_SETUID, uid, gid, 0);
+    if sr < 0 {
+        fs(a, F_SIGN_STATUS, 2);
+        print_str("desktop: setuid failed\r\n");
+        return;
+    }
+    fs(a, F_UID, uid);
+    fs(a, F_GID, gid);
+    let _u = buf_put_buf(
+        a + B_USER,
+        0,
+        a + B_USERNAME,
+        buf_len(a + B_USERNAME),
+    );
+    lookup_home(a);
+    let _d = buf_put_buf(a + B_FILES_DIR, 0, a + B_HOME, buf_len(a + B_HOME));
+    let _p = buf_put_buf(a + B_FILES_PATH, 0, a + B_HOME, buf_len(a + B_HOME));
+    fs(a, F_SCREEN, 1);
+    fs(a, F_SIGN_STATUS, 0);
+    fs(a, F_FOCUS, C_FERRA);
+    let line = a + B_LINE;
+    let mut loff = buf_put_str(line, 0, "desktop: signed in user=");
+    loff = buf_put_buf(line, loff, a + B_USER, buf_len(a + B_USER));
+    loff = buf_put_str(line, loff, " uid=");
+    loff = put_num(line, loff, uid);
+    loff = buf_put_str(line, loff, "\r\n");
+    print_buf(line, loff);
+}
+
+
+// ---- first-time setup wizard (screen 2) ----
+// GUI front end over user/src/setup-core.fer, the same core
+// the console wizard (/bin/setup) uses: trigger, validation
+// and account/config writes cannot drift between front ends.
+// Three steps in the sign-in panel style: root password,
+// first user, hostname/network/wallpaper. Passwords are
+// masked, never logged, and zeroed after apply. If setup is
+// completed on the console instead, the main loop polls and
+// switches to sign-in (the console wizard likewise waits
+// for the GUI unless Enter is pressed there).
+
+fn setup_init(a: usize) {
+    fs(a, F_SETUP_STEP, 0);
+    fs(a, F_SETUP_ERR, 0);
+    fs(a, F_SETUP_NET, 0);
+    fs(a, F_SETUP_WALL, 0);
+    fs(a, F_SETUP_BUSY, 0);
+    zero_buf(a + B_SU_ROOTPASS, 128);
+    zero_buf(a + B_SU_ROOTCONF, 128);
+    zero_buf(a + B_SU_USERPASS, 128);
+    zero_buf(a + B_SU_USERCONF, 128);
+    zero_buf(a + B_USERNAME, 128);
+    let _h = buf_put_str(a + B_SU_HOSTNAME, 0, "feros");
+    let _i = buf_put_str(a + B_SU_IP, 0, "10.0.2.15");
+    let _m = buf_put_str(a + B_SU_MASK, 0, "255.255.255.0");
+    let _g = buf_put_str(a + B_SU_GW, 0, "10.0.2.2");
+    let _d = buf_put_str(a + B_SU_DNS, 0, "10.0.2.3");
+}
+
+fn setup_first_focus(a: usize) -> usize {
+    let step = fg(a, F_SETUP_STEP);
+    if step == 0 {
+        C_SU_ROOTPASS
+    } else if step == 1 {
+        C_SU_USERNAME
+    } else {
+        C_SU_HOSTNAME
+    }
+}
+
+// Validate one step; on failure sets F_SETUP_ERR and returns
+// false. Error indices are drawn by draw_setup.
+fn setup_validate_step(a: usize, step: usize) -> bool {
+    if step == 0 {
+        if !su_valid_password(a + B_SU_ROOTPASS) {
+            fs(a, F_SETUP_ERR, 1);
+            fs(a, F_FOCUS, C_SU_ROOTPASS);
+            return false;
+        }
+        if !su_buf_eq(a + B_SU_ROOTPASS, a + B_SU_ROOTCONF) {
+            fs(a, F_SETUP_ERR, 2);
+            fs(a, F_FOCUS, C_SU_ROOTCONF);
+            return false;
+        }
+    } else if step == 1 {
+        if !su_valid_username(a + B_USERNAME) {
+            fs(a, F_SETUP_ERR, 3);
+            fs(a, F_FOCUS, C_SU_USERNAME);
+            return false;
+        }
+        if !su_valid_password(a + B_SU_USERPASS) {
+            fs(a, F_SETUP_ERR, 4);
+            fs(a, F_FOCUS, C_SU_USERPASS);
+            return false;
+        }
+        if !su_buf_eq(a + B_SU_USERPASS, a + B_SU_USERCONF) {
+            fs(a, F_SETUP_ERR, 5);
+            fs(a, F_FOCUS, C_SU_USERCONF);
+            return false;
+        }
+    } else {
+        if !su_valid_hostname(a + B_SU_HOSTNAME) {
+            fs(a, F_SETUP_ERR, 6);
+            fs(a, F_FOCUS, C_SU_HOSTNAME);
+            return false;
+        }
+        if fg(a, F_SETUP_NET) == 1 {
+            if parse_ip(a + B_SU_IP, buf_len(a + B_SU_IP)) == 0
+                || parse_ip(a + B_SU_MASK, buf_len(a + B_SU_MASK)) == 0
+                || parse_ip(a + B_SU_GW, buf_len(a + B_SU_GW)) == 0
+                || parse_ip(a + B_SU_DNS, buf_len(a + B_SU_DNS)) == 0
+            {
+                fs(a, F_SETUP_ERR, 7);
+                fs(a, F_FOCUS, C_SU_IP);
+                return false;
+            }
+        }
+    }
+    fs(a, F_SETUP_ERR, 0);
+    true
+}
+
+fn setup_next(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    win: usize,
+) {
+    if fg(a, F_SETUP_BUSY) == 1 {
+        return;
+    }
+    let step = fg(a, F_SETUP_STEP);
+    if !setup_validate_step(a, step) {
+        return;
+    }
+    if step < 2 {
+        fs(a, F_SETUP_STEP, step + 1);
+        fs(a, F_FOCUS, setup_first_focus(a));
+        fs(a, F_FORCE, 1);
+        return;
+    }
+    // Final step: re-validate everything, jumping back to a
+    // failing step, then apply via the shared core.
+    let mut s: usize = 0;
+    while s < 3 {
+        if !setup_validate_step(a, s) {
+            fs(a, F_SETUP_STEP, s);
+            fs(a, F_FORCE, 1);
+            return;
+        }
+        s += 1;
+    }
+    fs(a, F_SETUP_BUSY, 1);
+    fs(a, F_SETUP_ERR, 9);
+    draw_all(a, &mut *fb, font, theme);
+    present_regions(a, &*fb, win);
+    let netmode = fg(a, F_SETUP_NET);
+    let r = su_apply(
+        a + B_SU_WORK,
+        a + B_SU_ROOTPASS,
+        a + B_USERNAME,
+        a + B_SU_USERPASS,
+        a + B_SU_HOSTNAME,
+        netmode,
+        parse_ip(a + B_SU_IP, buf_len(a + B_SU_IP)),
+        parse_ip(a + B_SU_MASK, buf_len(a + B_SU_MASK)),
+        parse_ip(a + B_SU_GW, buf_len(a + B_SU_GW)),
+        parse_ip(a + B_SU_DNS, buf_len(a + B_SU_DNS)),
+        fg(a, F_SETUP_WALL),
+    );
+    zero_buf(a + B_SU_ROOTPASS, 128);
+    zero_buf(a + B_SU_ROOTCONF, 128);
+    zero_buf(a + B_SU_USERPASS, 128);
+    zero_buf(a + B_SU_USERCONF, 128);
+    fs(a, F_SETUP_BUSY, 0);
+    if r != 0 {
+        fs(a, F_SETUP_ERR, 8);
+        print_str("desktop: setup apply failed code=");
+        print_i64(r);
+        print_str("\r\n");
+        return;
+    }
+    let line = a + B_LINE;
+    let mut loff = buf_put_str(line, 0, "desktop: setup complete user=");
+    loff = buf_put_buf(line, loff, a + B_USERNAME, buf_len(a + B_USERNAME));
+    loff = buf_put_str(line, loff, " hostname=");
+    loff = buf_put_buf(line, loff, a + B_SU_HOSTNAME, buf_len(a + B_SU_HOSTNAME));
+    if netmode == 1 {
+        loff = buf_put_str(line, loff, " network=static\r\n");
+    } else {
+        loff = buf_put_str(line, loff, " network=dhcp\r\n");
+    }
+    print_buf(line, loff);
+    if netmode == 0 {
+        let d = su_run_dhcp(a + B_SU_WORK);
+        if d == 0 {
+            print_str("desktop: setup dhcp lease applied\r\n");
+        } else {
+            print_str("desktop: setup dhcp no lease, static defaults kept\r\n");
+        }
+    }
+    if fg(a, F_SETUP_WALL) == 1 {
+        fs(a, F_WALL_OK, 0);
+    }
+    // Straight to sign-in with the new username prefilled.
+    fs(a, F_SETUP_ERR, 0);
+    fs(a, F_SCREEN, 0);
+    fs(a, F_SIGN_STATUS, 0);
+    fs(a, F_FOCUS, C_PASSWORD);
+    print_str("desktop: sign-in screen up\r\n");
+}
+
+fn setup_back(a: usize) {
+    let step = fg(a, F_SETUP_STEP);
+    if step > 0 && fg(a, F_SETUP_BUSY) == 0 {
+        fs(a, F_SETUP_STEP, step - 1);
+        fs(a, F_SETUP_ERR, 0);
+        fs(a, F_FOCUS, setup_first_focus(a));
+        fs(a, F_FORCE, 1);
+    }
+}
+
+// ---- Files ----
+
+
+
+
+
+
+
+// ---- Terminal ----
+
+
+
+
+// Poll terminal pipe; returns true if the screen changed.
+
+
+// ---- Settings ----
+
+
+
+fn open_app(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    win: usize,
+    app: usize,
+) {
+    fs(a, F_LAUNCHER, 0);
+    fs(a, F_OPEN_MASK, fg(a, F_OPEN_MASK) | (1usize << (app - 1)));
+    fs(a, F_ACTIVE_APP, app);
+    if app == 1 {
+        fs(a, F_FOCUS, C_FILES_LIST);
+        if fg(a, F_FILES_STATE) == 0 {
+            let dir = a + B_LINE + 256;
+            let _n = buf_put_buf(dir, 0, a + B_FILES_DIR, buf_len(a + B_FILES_DIR));
+            files_load(a, &mut *fb, font, theme, win, dir);
+        }
+    } else if app == 2 {
+        fs(a, F_FOCUS, C_TERM_IN);
+        if fg(a, F_TERM_STATE) == 0 || fg(a, F_TERM_STATE) == 3 {
+            fs(a, F_TERM_LINES, 0);
+            zero_buf(a + B_TERM_CUR, 96);
+            fs(a, F_TERM_COL, 0);
+            fs(a, F_TERM_SCROLL, 0);
+            fs(a, F_TERM_FOLLOW, 1);
+            term_start(a);
+        }
+    } else {
+        fs(a, F_FOCUS, C_SET_CATS);
+        settings_load(a);
+    }
+    print_str("desktop: app opened ");
+    print_num(app);
+    print_str("\r\n");
+}
+
+// ---- drawing ----
+
+fn draw_button(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    id: usize,
+    label: &str,
+    scale: i32,
+) {
+    let r = ctrl_rect(a, id);
+    if r == 0 {
+        return;
+    }
+    let x = rect_x(r);
+    let y = rect_y(r);
+    let w = rect_w(r);
+    let h = rect_h(r);
+    let disabled = ctrl_disabled(a, id);
+    let mut bg = theme.button_bg;
+    let mut fg_col = theme.button_fg;
+    if disabled {
+        bg = theme.title_bg_unfocused;
+        fg_col = theme.title_fg_unfocused;
+    } else if fg(a, F_PRESSED) == id {
+        bg = theme.button_bg_pressed;
+    }
+    fb_fill_rect(&mut *fb, x, y, w, h, bg);
+    fb_rect(&mut *fb, x, y, w, h, theme.button_border);
+    if !disabled && fg(a, F_HOVER) == id {
+        fb_rect(&mut *fb, x + 1, y + 1, w - 2, h - 2, theme.title_fg_unfocused);
+    }
+    if fg(a, F_FOCUS) == id {
+        fb_rect(&mut *fb, x + 2, y + 2, w - 4, h - 4, rgb(255, 255, 255));
+    }
+    let size = if scale >= 2 { INTER_BIG_SEMI } else { INTER_BODY_SEMI };
+    let tw = inter_width(font, size, label);
+    let th = inter_line_height(font, size);
+    let _dw = inter_text(
+        &mut *fb,
+        font,
+        size,
+        x + (w - tw) / 2,
+        y + (h - th) / 2,
+        label,
+        fg_col,
+    );
+}
+
+fn draw_input(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    id: usize,
+    buf: usize,
+    masked: bool,
+) {
+    let r = ctrl_rect(a, id);
+    if r == 0 {
+        return;
+    }
+    let x = rect_x(r);
+    let y = rect_y(r);
+    let w = rect_w(r);
+    let h = rect_h(r);
+    fb_fill_rect(&mut *fb, x, y, w, h, theme.input_bg);
+    fb_rect(&mut *fb, x, y, w, h, theme.input_border);
+    if fg(a, F_HOVER) == id && fg(a, F_FOCUS) != id {
+        fb_rect(&mut *fb, x + 1, y + 1, w - 2, h - 2, theme.title_fg_unfocused);
+    }
+    if fg(a, F_FOCUS) == id {
+        fb_rect(&mut *fb, x + 1, y + 1, w - 2, h - 2, rgb(255, 255, 255));
+    }
+    let len = buf_len(buf);
+    // Horizontal scroll by pixels: show the longest suffix that
+    // fits the field (masked fields measure one '*' per character).
+    // The scroll offset advances by whole UTF-8 characters so a
+    // Vietnamese path/username never starts mid-sequence.
+    let budget = w - 20;
+    let mut start: usize = 0;
+    while start < len {
+        let shown_w = if masked {
+            inter_buf_chars(buf + start)
+                * inter_advance(font, INTER_BODY, 42)
+        } else {
+            inter_buf_width(font, INTER_BODY, buf + start, (len - start) as i32)
+        };
+        if shown_w <= budget {
+            break;
+        }
+        start += inter_buf_next_len(buf + start);
+    }
+    let ty = y + (h - inter_line_height(font, INTER_BODY)) / 2;
+    let shown_w = inter_buf_text(
+        &mut *fb,
+        font,
+        INTER_BODY,
+        x + 8,
+        ty,
+        buf + start,
+        theme.text_fg,
+        masked,
+        budget,
+    );
+    if fg(a, F_FOCUS) == id {
+        let cx = x + 8 + shown_w;
+        if cx < x + w - 4 {
+            fb_fill_rect(&mut *fb, cx, y + 5, 2, h - 10, theme.accent);
+        }
+    }
+}
+
+
+// ---- assets: wallpaper + icons from /share/feros (PNG) ----
+// Decoded once at startup into the arena; any failure leaves the
+// flat navy background / text-only controls (no crash).
+
+fn load_png_into(
+    a: usize,
+    path: &str,
+    dst: usize,
+    want_w: usize,
+    want_h: usize,
+    rp: usize,
+) -> bool {
+    // Chunked read: one 4096-byte SYS_READ returns 0 (kernel
+    // user-buffer validation), 8 KiB chunks work.
+    let fd = open_str(path, OPEN_READ);
+    if fd < 0 {
+        return false;
+    }
+    let mut done: usize = 0;
+    loop {
+        if done >= 4096 {
+            break;
+        }
+        let mut want: usize = 8192;
+        if done + want > 4096 {
+            want = 4096usize - done;
+        }
+        let n = sys_call(SYS_READ, fd as usize, rp + done, want);
+        if n == -11 {
+            sleep_ms(10); // VFS lock busy: retry, not EOF
+            continue;
+        }
+        if n <= 0 {
+            break;
+        }
+        done += n as usize;
+    }
+    let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+    if done == 0 {
+        return false;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < done {
+        bytes.push(peek(rp, i));
+        i += 1;
+    }
+    let mut img = png_empty();
+    let ok = match png_decode(&bytes, &mut img) {
+        Ok(_v) => true,
+        Err(_e) => false,
+    };
+    if !ok || img.w as usize != want_w || img.h as usize != want_h {
+        return false;
+    }
+    i = 0;
+    while i < want_w * want_h {
+        write_u64(a + dst + i * 4, img.px[i] as u64);
+        i += 1;
+    }
+    true
+}
+
+
+// Wallpaper ships as 6 raw BGRA chunks (wall0.raw..wall5.raw,
+// 512 KiB each): the PNG is 874 KB (over the FerFS file cap)
+// and decoding a 1024x768 PNG panics OOM in the desktop heap.
+// Chunks read straight into the arena pixel buffer.
+fn load_wallpaper(a: usize) -> bool {
+    let mut part: usize = 0;
+    while part < 6 {
+        let name = a + B_LINE;
+        let mut off = buf_put_str(name, 0, "/share/feros/wall");
+        poke(name, off, (48usize + part) as u8);
+        off += 1;
+        off = buf_put_str(name, off, ".raw");
+        let fd = open_path(name, OPEN_READ);
+        if fd < 0 {
+            return false;
+        }
+        let base = a + B_WALL + part * 524288;
+        let mut done: usize = 0;
+        while done < 524288 {
+            let n = sys_call(SYS_READ, fd as usize, base + done, 8192);
+            if n == -11 {
+                sleep_ms(10);
+                continue;
+            }
+            if n <= 0 {
+                break;
+            }
+            done += n as usize;
+        }
+        let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+        if done != 524288 {
+            return false;
+        }
+        part += 1;
+    }
+    true
+}
+
+fn load_assets(a: usize) {
+    let rp = a + B_TEMP; // icon PNGs are < 300 bytes
+    if load_wallpaper(a) {
+        fs(a, F_WALL_OK, 1);
+    }
+    let mut mask: usize = 0;
+    if load_png_into(a, "/share/feros/feros.png", B_ICONS, 16, 16, rp) {
+        mask = mask | 1;
+    }
+    if load_png_into(a, "/share/feros/files.png", B_ICONS + 1024, 16, 16, rp) {
+        mask = mask | 2;
+    }
+    if load_png_into(a, "/share/feros/terminal.png", B_ICONS + 2048, 16, 16, rp) {
+        mask = mask | 4;
+    }
+    if load_png_into(a, "/share/feros/settings.png", B_ICONS + 3072, 16, 16, rp) {
+        mask = mask | 8;
+    }
+    if load_png_into(a, "/share/feros/folder.png", B_ICONS + 4096, 16, 16, rp) {
+        mask = mask | 16;
+    }
+    if load_png_into(a, "/share/feros/text-file.png", B_ICONS + 5120, 16, 16, rp) {
+        mask = mask | 32;
+    }
+    if load_png_into(a, "/share/feros/executable.png", B_ICONS + 6144, 16, 16, rp) {
+        mask = mask | 64;
+    }
+    if load_png_into(a, "/share/feros/error.png", B_ICONS + 7168, 16, 16, rp) {
+        mask = mask | 128;
+    }
+    if load_png_into(a, "/share/feros/user.png", B_ICONS + 8192, 16, 16, rp) {
+        mask = mask | 256;
+    }
+    if load_png_into(a, "/share/feros/close.png", B_ICONS + 9216, 16, 16, rp) {
+        mask = mask | 512;
+    }
+    if load_png_into(a, "/share/feros/drive.png", B_ICONS + 10240, 16, 16, rp) {
+        mask = mask | 1024;
+    }
+    if load_png_into(a, "/share/feros/feros32.png", B_ICON32, 32, 32, rp) {
+        mask = mask | 2048;
+    }
+    fs(a, F_ICON_MASK, mask);
+    let line = a + B_LINE;
+    let mut loff = buf_put_str(line, 0, "desktop: assets wallpaper=");
+    loff = put_num(line, loff, fg(a, F_WALL_OK));
+    loff = buf_put_str(line, loff, " icons=");
+    loff = put_num(line, loff, mask);
+    loff = buf_put_str(line, loff, "\r\n");
+    print_buf(line, loff);
+}
+
+// Background: wallpaper clipped to the current clip rect, else
+// flat navy (spec fallback).
+fn draw_background(a: usize, fb: &mut Fb, theme: &Theme) {
+    if fg(a, F_SCREEN) == 2 && fg(a, F_SETUP_WALL) == 1 {
+        fb_fill_rect(&mut *fb, 0, 0, 1024, 768, theme.desktop_bg);
+        return;
+    }
+    if fg(a, F_WALL_OK) == 0 {
+        fb_fill_rect(&mut *fb, 0, 0, 1024, 768, theme.desktop_bg);
+        return;
+    }
+    let mut y = fb.cy;
+    while y < fb.cy + fb.ch {
+        let mut x = fb.cx;
+        while x < fb.cx + fb.cw {
+            let px = read_u64(a + B_WALL + ((y * 1024 + x) as usize) * 4);
+            fb.px[y * fb.w + x] = (px & 16777215u64) as u32;
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn draw_icon(a: usize, fb: &mut Fb, slot: usize, dx: i32, dy: i32) {
+    if fg(a, F_ICON_MASK) & (1usize << slot) == 0 {
+        return;
+    }
+    let base = a + B_ICONS + slot * 1024;
+    let mut yy: i32 = 0;
+    while yy < 16 {
+        let mut xx: i32 = 0;
+        while xx < 16 {
+            let p = read_u64(base + ((yy * 16 + xx) as usize) * 4) as u32;
+            let alpha = ((p >> 24) & 255u32) as i32;
+            let tx = dx + xx;
+            let ty = dy + yy;
+            if alpha == 255 {
+                fb_set(&mut *fb, tx, ty, p & 16777215u32);
+            } else if alpha > 0 && tx >= fb.cx && tx < fb.cx + fb.cw
+                && ty >= fb.cy && ty < fb.cy + fb.ch
+            {
+                let dst = fb.px[ty * fb.w + tx];
+                let ia = 255 - alpha;
+                let r = (((p >> 16) & 255u32) as i32 * alpha
+                    + ((dst >> 16) & 255u32) as i32 * ia) / 255;
+                let g = (((p >> 8) & 255u32) as i32 * alpha
+                    + ((dst >> 8) & 255u32) as i32 * ia) / 255;
+                let b = ((p & 255u32) as i32 * alpha
+                    + (dst & 255u32) as i32 * ia) / 255;
+                fb.px[ty * fb.w + tx] = rgb(r, g, b);
+            }
+            xx += 1;
+        }
+        yy += 1;
+    }
+}
+
+fn draw_icon32(a: usize, fb: &mut Fb, dx: i32, dy: i32) {
+    if fg(a, F_ICON_MASK) & 2048 == 0 {
+        return;
+    }
+    let base = a + B_ICON32;
+    let mut yy: i32 = 0;
+    while yy < 32 {
+        let mut xx: i32 = 0;
+        while xx < 32 {
+            let p = read_u64(base + ((yy * 32 + xx) as usize) * 4) as u32;
+            if ((p >> 24) & 255u32) == 255u32 {
+                fb_set(&mut *fb, dx + xx, dy + yy, p & 16777215u32);
+            }
+            xx += 1;
+        }
+        yy += 1;
+    }
+}
+
+fn draw_signin(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
+    draw_background(a, &mut *fb, theme);
+    fb_fill_rect(&mut *fb, 320, 204, 384, 344, theme.window_bg);
+    fb_rect(&mut *fb, 320, 204, 384, 344, theme.input_border);
+    draw_icon32(a, &mut *fb, 344, 220);
+    inter_text_sz(&mut *fb, font, 388, 228, "FerOS", theme.title_fg, 2);
+    inter_label(&mut *fb, font, 344, 316, "USERNAME", theme.text_fg);
+    draw_input(a, &mut *fb, font, theme, C_USERNAME, a + B_USERNAME, false);
+    inter_label(&mut *fb, font, 344, 380, "PASSWORD", theme.text_fg);
+    draw_input(a, &mut *fb, font, theme, C_PASSWORD, a + B_PASSWORD, true);
+    let status = fg(a, F_SIGN_STATUS);
+    if status == 1 {
+        inter_text_sz(
+            &mut *fb,
+            font,
+            344,
+            428,
+            "Enter username and password",
+            theme.accent,
+            1,
+        );
+    } else if status == 2 {
+        inter_text_sz(&mut *fb, font, 344, 428, "Sign in failed", theme.accent, 1);
+    } else if status == 3 {
+        inter_text_sz(&mut *fb, font, 344, 428, "Signing in...", theme.text_fg, 1);
+    }
+    draw_button(a, &mut *fb, font, theme, C_SIGNIN, "SIGN IN", 1);
+}
+
+
+fn draw_setup(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
+    draw_background(a, &mut *fb, theme);
+    fb_fill_rect(&mut *fb, 262, 84, 500, 600, theme.window_bg);
+    fb_rect(&mut *fb, 262, 84, 500, 600, theme.input_border);
+    draw_icon32(a, &mut *fb, 286, 100);
+    inter_text_sz(&mut *fb, font, 330, 108, "FerOS setup", theme.title_fg, 2);
+    let step = fg(a, F_SETUP_STEP);
+    if step == 0 {
+        inter_text_sz(&mut *fb, font, 286, 148, "Step 1 of 3: root password", theme.text_fg, 1);
+        inter_label(&mut *fb, font, 286, 178, "ROOT PASSWORD", theme.text_fg);
+        draw_input(a, &mut *fb, font, theme, C_SU_ROOTPASS, a + B_SU_ROOTPASS, true);
+        inter_label(&mut *fb, font, 286, 248, "CONFIRM ROOT PASSWORD", theme.text_fg);
+        draw_input(a, &mut *fb, font, theme, C_SU_ROOTCONF, a + B_SU_ROOTCONF, true);
+        inter_text_sz(&mut *fb, font, 286, 304, "At least 6 characters, no spaces.", theme.title_fg_unfocused, 1);
+    } else if step == 1 {
+        inter_text_sz(&mut *fb, font, 286, 148, "Step 2 of 3: first user", theme.text_fg, 1);
+        inter_label(&mut *fb, font, 286, 178, "USERNAME", theme.text_fg);
+        draw_input(a, &mut *fb, font, theme, C_SU_USERNAME, a + B_USERNAME, false);
+        inter_label(&mut *fb, font, 286, 248, "USER PASSWORD", theme.text_fg);
+        draw_input(a, &mut *fb, font, theme, C_SU_USERPASS, a + B_SU_USERPASS, true);
+        inter_label(&mut *fb, font, 286, 318, "CONFIRM USER PASSWORD", theme.text_fg);
+        draw_input(a, &mut *fb, font, theme, C_SU_USERCONF, a + B_SU_USERCONF, true);
+    } else {
+        inter_text_sz(&mut *fb, font, 286, 148, "Step 3 of 3: system", theme.text_fg, 1);
+        inter_label(&mut *fb, font, 286, 176, "HOSTNAME", theme.text_fg);
+        draw_input(a, &mut *fb, font, theme, C_SU_HOSTNAME, a + B_SU_HOSTNAME, false);
+        inter_label(&mut *fb, font, 286, 232, "NETWORK", theme.text_fg);
+        if fg(a, F_SETUP_NET) == 0 {
+            draw_button(a, &mut *fb, font, theme, C_SU_NET, "Network: DHCP (default)", 1);
+        } else {
+            draw_button(a, &mut *fb, font, theme, C_SU_NET, "Network: Static", 1);
+            inter_label(&mut *fb, font, 286, 292, "IP ADDRESS", theme.text_fg);
+            draw_input(a, &mut *fb, font, theme, C_SU_IP, a + B_SU_IP, false);
+            inter_label(&mut *fb, font, 286, 348, "NETMASK", theme.text_fg);
+            draw_input(a, &mut *fb, font, theme, C_SU_MASK, a + B_SU_MASK, false);
+            inter_label(&mut *fb, font, 286, 404, "GATEWAY", theme.text_fg);
+            draw_input(a, &mut *fb, font, theme, C_SU_GW, a + B_SU_GW, false);
+            inter_label(&mut *fb, font, 286, 460, "DNS SERVER", theme.text_fg);
+            draw_input(a, &mut *fb, font, theme, C_SU_DNS, a + B_SU_DNS, false);
+        }
+        if fg(a, F_SETUP_WALL) == 0 {
+            draw_button(a, &mut *fb, font, theme, C_SU_WALL, "Wallpaper: Navy waves", 1);
+        } else {
+            draw_button(a, &mut *fb, font, theme, C_SU_WALL, "Wallpaper: Flat navy", 1);
+        }
+    }
+    let err = fg(a, F_SETUP_ERR);
+    if err == 1 || err == 4 {
+        inter_text_sz(&mut *fb, font, 286, 588, "Password must be 6-64 characters, no spaces", theme.accent, 1);
+    } else if err == 2 || err == 5 {
+        inter_text_sz(&mut *fb, font, 286, 588, "Passwords do not match", theme.accent, 1);
+    } else if err == 3 {
+        inter_text_sz(&mut *fb, font, 286, 588, "Username: letter or _ first, then letters/digits/_/-", theme.accent, 1);
+    } else if err == 6 {
+        inter_text_sz(&mut *fb, font, 286, 588, "Hostname: letters, digits and - only", theme.accent, 1);
+    } else if err == 7 {
+        inter_text_sz(&mut *fb, font, 286, 588, "Enter valid dotted IPv4 addresses", theme.accent, 1);
+    } else if err == 8 {
+        inter_text_sz(&mut *fb, font, 286, 588, "Setup failed; check the fields and retry", theme.accent, 1);
+    } else if err == 9 {
+        inter_text_sz(&mut *fb, font, 286, 588, "Applying setup...", theme.text_fg, 1);
+    }
+    draw_button(a, &mut *fb, font, theme, C_SU_BACK, "BACK", 1);
+    if step < 2 {
+        draw_button(a, &mut *fb, font, theme, C_SU_NEXT, "NEXT", 1);
+    } else {
+        draw_button(a, &mut *fb, font, theme, C_SU_NEXT, "FINISH", 1);
+    }
+}
+
+fn draw_window_frame(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    title_buf: usize,
+    title: &str,
+) {
+    let x = win_x(a);
+    let y = win_y(a);
+    fb_fill_rect(&mut *fb, x, y, 784, 560, theme.window_bg);
+    fb_fill_rect(&mut *fb, x, y, 784, 28, theme.title_bg);
+    fb_rect(&mut *fb, x, y, 784, 560, theme.accent);
+    fb_rect(&mut *fb, x + 1, y + 1, 782, 558, theme.accent);
+    let app = fg(a, F_ACTIVE_APP);
+    if app == 1 {
+        draw_icon(a, &mut *fb, IC_FILES, x + 8, y + 6);
+    } else if app == 2 {
+        draw_icon(a, &mut *fb, IC_TERM, x + 8, y + 6);
+    } else if app == 3 {
+        draw_icon(a, &mut *fb, IC_SET, x + 8, y + 6);
+    }
+    if title_buf != 0 {
+        draw_buf(&mut *fb, font, x + 32, y + 10, title_buf, 700, theme.title_fg, 3);
+    } else {
+        inter_text_sz(&mut *fb, font, x + 32, y + 10, title, theme.title_fg, 1);
+    }
+    // Close box.
+    let r = ctrl_rect(a, C_CLOSE);
+    fb_fill_rect(&mut *fb, rect_x(r), rect_y(r), 18, 18, theme.button_bg_pressed);
+    fb_rect(&mut *fb, rect_x(r), rect_y(r), 18, 18, theme.button_border);
+    if fg(a, F_HOVER) == C_CLOSE {
+        fb_rect(
+            &mut *fb,
+            rect_x(r) + 1,
+            rect_y(r) + 1,
+            16,
+            16,
+            theme.title_fg_unfocused,
+        );
+    }
+    if fg(a, F_FOCUS) == C_CLOSE {
+        fb_rect(&mut *fb, rect_x(r) + 2, rect_y(r) + 2, 14, 14, rgb(255, 255, 255));
+    }
+    inter_text_sz(
+        &mut *fb,
+        font,
+        rect_x(r) + 5,
+        rect_y(r) + 5,
+        "x",
+        theme.button_fg,
+        1,
+    );
+}
+
+fn draw_scrollbar(
+    fb: &mut Fb,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    h: i32,
+    total: usize,
+    visible: usize,
+    offset: usize,
+) {
+    fb_fill_rect(&mut *fb, x, y, 8, h, theme.list_bg);
+    fb_rect(&mut *fb, x, y, 8, h, theme.input_border);
+    if total <= visible || total == 0 {
+        fb_fill_rect(&mut *fb, x + 1, y + 1, 6, h - 2, theme.title_bg);
+        return;
+    }
+    let thumb_h = (h * (visible as i32)) / (total as i32);
+    let max_off = total - visible;
+    let thumb_y = y + ((h - thumb_h) * (offset as i32)) / (max_off as i32);
+    fb_fill_rect(&mut *fb, x + 1, thumb_y, 6, thumb_h, theme.accent);
+}
+
+
+
+
+
+
+fn draw_modal(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
+    fb_fill_rect(&mut *fb, 312, 260, 400, 208, theme.window_bg);
+    fb_fill_rect(&mut *fb, 312, 260, 400, 28, theme.title_bg);
+    fb_rect(&mut *fb, 312, 260, 400, 208, theme.accent);
+    fb_rect(&mut *fb, 313, 261, 398, 206, theme.accent);
+    inter_text_sz(&mut *fb, font, 324, 270, "Error", theme.title_fg, 1);
+    let cr = ctrl_rect(a, C_MODAL_CLOSE);
+    fb_fill_rect(&mut *fb, rect_x(cr), rect_y(cr), 18, 18, theme.button_bg);
+    fb_rect(&mut *fb, rect_x(cr), rect_y(cr), 18, 18, theme.button_border);
+    inter_text_sz(&mut *fb, font, rect_x(cr) + 5, rect_y(cr) + 5, "x", theme.button_fg, 1);
+    fb_fill_rect(&mut *fb, 336, 300, 352, 64, theme.input_bg);
+    fb_rect(&mut *fb, 336, 300, 352, 64, theme.input_border);
+    draw_icon(a, &mut *fb, IC_ERROR, 344, 308);
+    inter_text_sz(
+        &mut *fb,
+        font,
+        368,
+        312,
+        "Cannot open this folder",
+        theme.text_fg,
+        1,
+    );
+    inter_text_sz(
+        &mut *fb,
+        font,
+        368,
+        336,
+        "Check access and try again",
+        theme.text_fg,
+        1,
+    );
+    draw_button(a, &mut *fb, font, theme, C_MODAL_OK, "OK", 1);
+}
+
+fn draw_desktop(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
+    draw_background(a, &mut *fb, theme);
+    let app = fg(a, F_ACTIVE_APP);
+    if app == 1 {
+        draw_files(a, &mut *fb, font, theme);
+    } else if app == 2 {
+        draw_terminal(a, &mut *fb, font, theme);
+    } else if app == 3 {
+        draw_settings(a, &mut *fb, font, theme);
+    }
+    // Launcher menu above the taskbar.
+    if fg(a, F_LAUNCHER) == 1 {
+        fb_fill_rect(&mut *fb, 8, 664, 220, 60, theme.menu_bg);
+        fb_rect(&mut *fb, 8, 664, 220, 60, theme.input_border);
+        let ids: [usize; 3] = [C_LAUNCH_FILES, C_LAUNCH_TERM, C_LAUNCH_SET];
+        let mut i: usize = 0;
+        while i < 3 {
+            let ry = 664 + (i as i32) * 20;
+            if fg(a, F_HOVER) == ids[i] || fg(a, F_FOCUS) == ids[i] {
+                fb_fill_rect(&mut *fb, 9, ry, 218, 20, theme.list_highlight);
+            }
+            if fg(a, F_FOCUS) == ids[i] {
+                fb_rect(&mut *fb, 10, ry + 1, 216, 18, rgb(255, 255, 255));
+            }
+            if i == 0 {
+                draw_icon(a, &mut *fb, IC_FILES, 16, ry + 2);
+                inter_text_sz(&mut *fb, font, 40, ry + 6, "Files", theme.menu_fg, 1);
+            } else if i == 1 {
+                draw_icon(a, &mut *fb, IC_TERM, 16, ry + 2);
+                inter_text_sz(&mut *fb, font, 40, ry + 6, "Terminal", theme.menu_fg, 1);
+            } else {
+                draw_icon(a, &mut *fb, IC_SET, 16, ry + 2);
+                inter_text_sz(&mut *fb, font, 40, ry + 6, "Settings", theme.menu_fg, 1);
+            }
+            i += 1;
+        }
+    }
+    // Taskbar.
+    fb_fill_rect(&mut *fb, 0, 728, 1024, 40, theme.taskbar_bg);
+    fb_fill_rect(&mut *fb, 0, 728, 1024, 1, theme.input_border);
+    draw_button(a, &mut *fb, font, theme, C_FERRA, "Ferra", 2);
+    if fg(a, F_OPEN_MASK) & 1 != 0 {
+        draw_button(a, &mut *fb, font, theme, C_TASK_FILES, "Files", 1);
+        draw_icon(a, &mut *fb, IC_FILES, 144, 740);
+    }
+    if fg(a, F_OPEN_MASK) & 2 != 0 {
+        draw_button(a, &mut *fb, font, theme, C_TASK_TERM, "Terminal", 1);
+        draw_icon(a, &mut *fb, IC_TERM, 332, 740);
+    }
+    if fg(a, F_OPEN_MASK) & 4 != 0 {
+        draw_button(a, &mut *fb, font, theme, C_TASK_SET, "Settings", 1);
+        draw_icon(a, &mut *fb, IC_SET, 520, 740);
+    }
+    // Signed-in user + clock at the right.
+    let line = a + B_LINE;
+    let mut off = buf_put_buf(line, 0, a + B_USER, buf_len(a + B_USER));
+    off = buf_put_str(line, off, "   ");
+    let t = time_now() % 86400;
+    off = put_2digit(line, off, t / 3600);
+    poke(line, off, 58u8);
+    off += 1;
+    poke(line, off, 0u8);
+    off = put_2digit(line, off, (t / 60) % 60);
+    poke(line, off, 58u8);
+    off += 1;
+    poke(line, off, 0u8);
+    off = put_2digit(line, off, t % 60);
+    let tw = inter_buf_width(font, INTER_BODY, line, 512);
+    draw_buf(
+        &mut *fb,
+        font,
+        1024 - 16 - tw,
+        744,
+        line,
+        tw,
+        theme.taskbar_fg,
+        1,
+    );
+    if fg(a, F_MODAL) == 1 {
+        draw_modal(a, &mut *fb, font, theme);
+    }
+}
+
+fn draw_all(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
+    if fg(a, F_DIRTY_W) != 0 && fg(a, F_FORCE) == 0 {
+        fb_set_clip(
+            &mut *fb,
+            fg(a, F_DIRTY_X) as i32,
+            fg(a, F_DIRTY_Y) as i32,
+            fg(a, F_DIRTY_W) as i32,
+            fg(a, F_DIRTY_H) as i32,
+        );
+    }
+    if fg(a, F_SCREEN) == 2 {
+        draw_setup(a, &mut *fb, font, theme);
+    } else if fg(a, F_SCREEN) == 0 {
+        draw_signin(a, &mut *fb, font, theme);
+    } else {
+        draw_desktop(a, &mut *fb, font, theme);
+    }
+    fb_reset_clip(&mut *fb);
+}
+
+// ---- input handling ----
+
+fn close_modal(a: usize) {
+    fs(a, F_FORCE, 1);
+    fs(a, F_MODAL, 0);
+    let ret = fg(a, F_MODAL_RETURN);
+    if ret != 0 && ctrl_rect(a, ret) != 0 {
+        fs(a, F_FOCUS, ret);
+    } else {
+        fs(a, F_FOCUS, C_FILES_LIST);
+    }
+}
+
+fn activate(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    win: usize,
+    id: usize,
+) {
+    if ctrl_disabled(a, id) {
+        return;
+    }
+    if id == C_SU_NEXT {
+        setup_next(a, &mut *fb, font, theme, win);
+    } else if id == C_SU_BACK {
+        setup_back(a);
+    } else if id == C_SU_NET {
+        fs(a, F_SETUP_NET, if fg(a, F_SETUP_NET) == 0 { 1 } else { 0 });
+        fs(a, F_FORCE, 1);
+    } else if id == C_SU_WALL {
+        fs(a, F_SETUP_WALL, if fg(a, F_SETUP_WALL) == 0 { 1 } else { 0 });
+        fs(a, F_FORCE, 1);
+    } else if id == C_SIGNIN {
+        sign_in_submit(a, &mut *fb, font, theme, win);
+    } else if id == C_FERRA {
+        if fg(a, F_LAUNCHER) == 1 {
+            fs(a, F_LAUNCHER, 0);
+            fs(a, F_FOCUS, C_FERRA);
+        } else {
+            fs(a, F_LAUNCHER, 1);
+            fs(a, F_FOCUS, C_LAUNCH_FILES);
+        }
+    } else if id == C_LAUNCH_FILES {
+        open_app(a, &mut *fb, font, theme, win, 1);
+    } else if id == C_LAUNCH_TERM {
+        open_app(a, &mut *fb, font, theme, win, 2);
+    } else if id == C_LAUNCH_SET {
+        open_app(a, &mut *fb, font, theme, win, 3);
+    } else if id == C_TASK_FILES {
+        open_app(a, &mut *fb, font, theme, win, 1);
+    } else if id == C_TASK_TERM {
+        open_app(a, &mut *fb, font, theme, win, 2);
+    } else if id == C_TASK_SET {
+        open_app(a, &mut *fb, font, theme, win, 3);
+    } else if id == C_CLOSE {
+        fs(a, F_ACTIVE_APP, 0);
+        fs(a, F_FOCUS, C_FERRA);
+    } else if id == C_FILES_OPEN {
+        files_open_path(a, &mut *fb, font, theme, win);
+    } else if id == C_MODAL_OK || id == C_MODAL_CLOSE {
+        close_modal(a);
+    }
+}
+
+
+fn on_click(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    win: usize,
+    x: i32,
+    y: i32,
+) {
+    clear_dirty(a); // clicks repaint regions, not a hover rect
+    fs(a, F_FORCE, 1);
+    let hit = hit_test(a, x, y);
+    if fg(a, F_MODAL) == 1 {
+        if hit == C_MODAL_OK || hit == C_MODAL_CLOSE {
+            fs(a, F_PRESSED, hit);
+            activate(a, &mut *fb, font, theme, win, hit);
+        }
+        return;
+    }
+    if fg(a, F_LAUNCHER) == 1
+        && hit != C_LAUNCH_FILES
+        && hit != C_LAUNCH_TERM
+        && hit != C_LAUNCH_SET
+        && hit != C_FERRA
+    {
+        fs(a, F_LAUNCHER, 0);
+    }
+    if hit == 99 {
+        // App window: title drag or body focus.
+        if y < win_y(a) + 28 {
+            fs(a, F_DRAG, 1);
+            fs(a, F_DRAG_DX, (x - win_x(a)) as usize);
+            fs(a, F_DRAG_DY, (y - win_y(a)) as usize);
+        }
+        let app = fg(a, F_ACTIVE_APP);
+        if app == 1 {
+            fs(a, F_FOCUS, C_FILES_LIST);
+        } else if app == 2 {
+            fs(a, F_FOCUS, C_TERM_IN);
+        } else if app == 3 {
+            fs(a, F_FOCUS, C_SET_CATS);
+        }
+        return;
+    }
+    if hit == 0 {
+        return;
+    }
+    fs(a, F_FOCUS, hit);
+    fs(a, F_PRESSED, hit);
+    // Row selection inside list-like controls.
+    if hit == C_FILES_LIST {
+        let r = ctrl_rect(a, hit);
+        if x >= rect_x(r) + 568 {
+            fs(a, F_DRAG, 3);
+            on_drag(a, x, y);
+            return;
+        }
+        let row = ((y - rect_y(r)) / 18) as usize;
+        let idx = fg(a, F_FILES_SCROLL) + row;
+        if idx < fg(a, F_FILES_COUNT) {
+            fs(a, F_FILES_SEL, idx);
+            let now = ticks();
+            if fg(a, F_CLICK_ID) == hit && now - fg(a, F_CLICK_TICK) < 50 {
+                files_open_selected(a, &mut *fb, font, theme, win);
+                fs(a, F_CLICK_ID, 0);
+                return;
+            }
+            fs(a, F_CLICK_ID, hit);
+            fs(a, F_CLICK_TICK, now);
+        }
+        return;
+    }
+    if hit == C_FILES_NAV {
+        let r = ctrl_rect(a, hit);
+        let row = ((y - rect_y(r)) / 18) as usize;
+        if row < 5 {
+            fs(a, F_FILES_NAV, row);
+            let dir = a + B_LINE + 256;
+            files_nav_path(a, row, dir);
+            files_load(a, &mut *fb, font, theme, win, dir);
+        }
+        return;
+    }
+    if hit == C_SET_CATS {
+        let r = ctrl_rect(a, hit);
+        let row = ((y - rect_y(r)) / 18) as usize;
+        if row < 4 {
+            fs(a, F_SET_CAT, row);
+            settings_load(a);
+        }
+        return;
+    }
+    if hit == C_TERM_OUT {
+        let r = ctrl_rect(a, hit);
+        if x >= rect_x(r) + 744 {
+            fs(a, F_DRAG, 2);
+            on_drag(a, x, y);
+        }
+        return;
+    }
+    if hit == C_USERNAME || hit == C_PASSWORD || hit == C_FILES_PATH
+        || hit == C_TERM_IN || hit == C_SU_ROOTPASS
+        || hit == C_SU_ROOTCONF || hit == C_SU_USERNAME
+        || hit == C_SU_USERPASS || hit == C_SU_USERCONF
+        || hit == C_SU_HOSTNAME || hit == C_SU_IP
+        || hit == C_SU_MASK || hit == C_SU_GW || hit == C_SU_DNS
+    {
+        return; // focus only
+    }
+    activate(a, &mut *fb, font, theme, win, hit);
+}
+
+fn on_drag(a: usize, x: i32, y: i32) {
+    let drag = fg(a, F_DRAG);
+    if drag == 1 {
+        mark_dirty(a, fg(a, F_WIN_X), fg(a, F_WIN_Y), 784, 560);
+        let mut nx = x - (fg(a, F_DRAG_DX) as i32);
+        let mut ny = y - (fg(a, F_DRAG_DY) as i32);
+        if nx < 0 {
+            nx = 0;
+        }
+        if nx > 240 {
+            nx = 240;
+        }
+        if ny < 0 {
+            ny = 0;
+        }
+        if ny > 168 {
+            ny = 168;
+        }
+        fs(a, F_WIN_X, nx as usize);
+        fs(a, F_WIN_Y, ny as usize);
+        mark_dirty(a, nx as usize, ny as usize, 784, 560);
+    } else if drag == 2 {
+        let r = ctrl_rect(a, C_TERM_OUT);
+        let total = fg(a, F_TERM_LINES) + 1;
+        if total > 28 {
+            let rel = y - rect_y(r);
+            let mut off = 0usize;
+            if rel > 0 {
+                off = ((rel as usize) * (total - 28)) / 460;
+            }
+            if off > total - 28 {
+                off = total - 28;
+            }
+            fs(a, F_TERM_SCROLL, off);
+            fs(a, F_TERM_FOLLOW, if off >= total - 28 { 1 } else { 0 });
+        }
+    } else if drag == 3 {
+        let r = ctrl_rect(a, C_FILES_LIST);
+        let count = fg(a, F_FILES_COUNT);
+        if count > 21 {
+            let rel = y - rect_y(r);
+            let mut off = 0usize;
+            if rel > 0 {
+                off = ((rel as usize) * (count - 21)) / 392;
+            }
+            if off > count - 21 {
+                off = count - 21;
+            }
+            fs(a, F_FILES_SCROLL, off);
+        }
+    }
+}
+
+
+fn on_key(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    win: usize,
+    key: usize,
+) {
+    // Damage tracking: sign-in keys repaint the panel; desktop
+    // text/Tab keys repaint the focused control; navigation
+    // keys repaint the app window.
+    if fg(a, F_SCREEN) == 0 {
+        mark_dirty(a, 320, 204, 384, 344);
+    } else if fg(a, F_SCREEN) == 2 {
+        mark_dirty(a, 262, 84, 500, 600);
+    } else if key == KEY_UP || key == KEY_DOWN || key == KEY_PAGE_UP
+        || key == KEY_PAGE_DOWN || key == 10 || key == 13
+    {
+        if fg(a, F_ACTIVE_APP) != 0 {
+            mark_dirty(a, fg(a, F_WIN_X), fg(a, F_WIN_Y), 784, 560);
+        }
+        if fg(a, F_MODAL) == 1 {
+            mark_dirty(a, 312, 260, 400, 208);
+        }
+        mark_dirty(a, 0, 664, 1024, 104);
+    } else {
+        mark_dirty_ctrl(a, fg(a, F_FOCUS));
+    }
+    if fg(a, F_MODAL) == 1 {
+        if key == 27 || key == 10 || key == 13 {
+            fs(a, F_FORCE, 1);
+            close_modal(a);
+        }
+        return;
+    }
+    if key == 9 {
+        focus_move(a, 1);
+        mark_dirty_ctrl(a, fg(a, F_FOCUS));
+        return;
+    }
+    if key == KEY_SHIFT_TAB {
+        focus_move(a, -1);
+        mark_dirty_ctrl(a, fg(a, F_FOCUS));
+        return;
+    }
+    if key == 27 {
+        fs(a, F_FORCE, 1);
+        if fg(a, F_SCREEN) == 2 {
+            setup_back(a);
+        }
+        if fg(a, F_LAUNCHER) == 1 {
+            fs(a, F_LAUNCHER, 0);
+            fs(a, F_FOCUS, C_FERRA);
+        }
+        return;
+    }
+    let focus = fg(a, F_FOCUS);
+    if key == KEY_UP || key == KEY_DOWN {
+        let delta: i32 = if key == KEY_UP { -1 } else { 1 };
+        if focus == C_FILES_LIST && fg(a, F_FILES_COUNT) > 0 {
+            let mut sel = fg(a, F_FILES_SEL) as i32 + delta;
+            if sel < 0 {
+                sel = 0;
+            }
+            if sel >= fg(a, F_FILES_COUNT) as i32 {
+                sel = (fg(a, F_FILES_COUNT) as i32) - 1;
+            }
+            fs(a, F_FILES_SEL, sel as usize);
+            files_ensure_sel_visible(a);
+        } else if focus == C_FILES_NAV {
+            let mut nav = fg(a, F_FILES_NAV) as i32 + delta;
+            if nav < 0 {
+                nav = 0;
+            }
+            if nav > 4 {
+                nav = 4;
+            }
+            fs(a, F_FILES_NAV, nav as usize);
+        } else if focus == C_SET_CATS {
+            let mut cat = fg(a, F_SET_CAT) as i32 + delta;
+            if cat < 0 {
+                cat = 0;
+            }
+            if cat > 3 {
+                cat = 3;
+            }
+            fs(a, F_SET_CAT, cat as usize);
+            settings_load(a);
+        } else if focus == C_LAUNCH_FILES || focus == C_LAUNCH_TERM
+            || focus == C_LAUNCH_SET
+        {
+            focus_move(a, delta);
+        } else if focus == C_TERM_OUT || focus == C_TERM_IN {
+            term_scroll_by(a, delta);
+        }
+        return;
+    }
+    if key == KEY_PAGE_UP || key == KEY_PAGE_DOWN {
+        let delta: i32 = if key == KEY_PAGE_UP { -20 } else { 20 };
+        if focus == C_TERM_OUT || focus == C_TERM_IN {
+            term_scroll_by(a, delta);
+        } else if focus == C_FILES_LIST && fg(a, F_FILES_COUNT) > 0 {
+            let mut sel = fg(a, F_FILES_SEL) as i32 + delta;
+            if sel < 0 {
+                sel = 0;
+            }
+            if sel >= fg(a, F_FILES_COUNT) as i32 {
+                sel = (fg(a, F_FILES_COUNT) as i32) - 1;
+            }
+            fs(a, F_FILES_SEL, sel as usize);
+            files_ensure_sel_visible(a);
+        }
+        return;
+    }
+    if key == 10 || key == 13 {
+        if fg(a, F_SCREEN) == 2 {
+            if focus == C_SU_BACK || focus == C_SU_NET
+                || focus == C_SU_WALL
+            {
+                activate(a, &mut *fb, font, theme, win, focus);
+            } else {
+                setup_next(a, &mut *fb, font, theme, win);
+            }
+        } else if focus == C_USERNAME {
+            fs(a, F_FOCUS, C_PASSWORD);
+        } else if focus == C_PASSWORD {
+            sign_in_submit(a, &mut *fb, font, theme, win);
+        } else if focus == C_TERM_IN {
+            term_send_line(a);
+        } else if focus == C_FILES_PATH {
+            files_open_path(a, &mut *fb, font, theme, win);
+        } else if focus == C_FILES_LIST {
+            files_open_selected(a, &mut *fb, font, theme, win);
+        } else if focus == C_FILES_NAV {
+            let dir = a + B_LINE + 256;
+            files_nav_path(a, fg(a, F_FILES_NAV), dir);
+            files_load(a, &mut *fb, font, theme, win, dir);
+        } else if focus == C_SET_CATS {
+            settings_load(a);
+        } else {
+            activate(a, &mut *fb, font, theme, win, focus);
+        }
+        return;
+    }
+    // Text editing in the focused input.
+    if focus == C_SU_ROOTPASS {
+        let _c = edit_key(a + B_SU_ROOTPASS, 64, key);
+    } else if focus == C_SU_ROOTCONF {
+        let _c = edit_key(a + B_SU_ROOTCONF, 64, key);
+    } else if focus == C_SU_USERNAME {
+        let _c = edit_key(a + B_USERNAME, 64, key);
+    } else if focus == C_SU_USERPASS {
+        let _c = edit_key(a + B_SU_USERPASS, 64, key);
+    } else if focus == C_SU_USERCONF {
+        let _c = edit_key(a + B_SU_USERCONF, 64, key);
+    } else if focus == C_SU_HOSTNAME {
+        let _c = edit_key(a + B_SU_HOSTNAME, 64, key);
+    } else if focus == C_SU_IP {
+        let _c = edit_key(a + B_SU_IP, 32, key);
+    } else if focus == C_SU_MASK {
+        let _c = edit_key(a + B_SU_MASK, 32, key);
+    } else if focus == C_SU_GW {
+        let _c = edit_key(a + B_SU_GW, 32, key);
+    } else if focus == C_SU_DNS {
+        let _c = edit_key(a + B_SU_DNS, 32, key);
+    } else if focus == C_USERNAME {
+        let _c = edit_key(a + B_USERNAME, 64, key);
+    } else if focus == C_PASSWORD {
+        let _c = edit_key(a + B_PASSWORD, 64, key);
+    } else if focus == C_FILES_PATH {
+        let _c = edit_key(a + B_FILES_PATH, 200, key);
+    } else if focus == C_TERM_IN || focus == C_TERM_OUT {
+        if key >= 32 && key < 127 || key == 8 {
+            fs(a, F_FOCUS, C_TERM_IN);
+            let _c = edit_key(a + B_TERM_INPUT, 200, key);
+        }
+    }
+}
+
+fn main() {
+    // Heap scratch + state arena, kept alive for all of main
+    // (stack arrays alias locals under the Ferra compiler).
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    let mut arena_vec: Vec<u64> = Vec::new();
+    let mut ai: usize = 0;
+    // 440000 u64 = 3.52 MB: wallpaper/icons plus the 134615-byte
+    // Inter atlas arena at B_INTER (ASCII+Vietnamese glyphs).
+    while ai < 440000 {
+        arena_vec.push(0u64);
+        ai += 1;
+    }
+    let a: usize = unsafe { (&raw const arena_vec[0]) as usize };
+    fs(a, F_WIN_X, 120);
+    fs(a, F_WIN_Y, 80);
+    fs(a, F_FOCUS, C_USERNAME);
+    fs(a, F_TERM_FOLLOW, 1);
+    let _h = buf_put_str(a + B_HOME, 0, "/");
+    let _d = buf_put_str(a + B_FILES_DIR, 0, "/");
+    let _p = buf_put_str(a + B_FILES_PATH, 0, "/");
+
+    if disp_connect(1024, 768) != 0 {
+        print_str("desktop: cannot connect to display server\r\n");
+        exit(1);
+    }
+    let win_i = disp_create_window(0, 0, 1024, 768, "FerOS Desktop");
+    if win_i < 0 {
+        print_str("desktop: create window failed\r\n");
+        exit(1);
+    }
+    let win = win_i as usize;
+    print_str("desktop: connected, window up\r\n");
+
+    load_assets(a);
+    // First boot with no configured accounts: setup wizard
+    // before sign-in (shared core with the console wizard).
+    // A recorded flat-wallpaper choice is honoured here.
+    if su_wallpaper_flat(a + B_SU_WORK) {
+        fs(a, F_WALL_OK, 0);
+    }
+    if su_setup_needed(a + B_SU_WORK) {
+        setup_init(a);
+        fs(a, F_SCREEN, 2);
+        fs(a, F_FOCUS, C_SU_ROOTPASS);
+        fs(a, F_SETUP_POLL, ticks());
+    }
+    let theme = theme_default();
+    let font = inter_fonts(a + B_INTER);
+    let mut fb = fb_new(1024, 768);
+    draw_all(a, &mut fb, &font, &theme);
+    present(&fb, win);
+    print_str("desktop: first frame presented hash=");
+    print_num(fb_hash(&fb) as usize);
+    print_str("\r\n");
+    if fg(a, F_SCREEN) == 2 {
+        print_str("desktop: setup screen up\r\n");
+    } else {
+        print_str("desktop: sign-in screen up\r\n");
+    }
+
+    let mut msg_vec: Vec<u64> = Vec::new();
+    let mut mi: usize = 0;
+    while mi < 128 {
+        msg_vec.push(0u64);
+        mi += 1;
+    }
+    let msg: usize = unsafe { (&raw const msg_vec[0]) as usize };
+    loop {
+        let mut redraw = false;
+        // Drain queued messages before redrawing: typing while a
+        // frame composites must batch into one repaint.
+        let mut batch: usize = 0;
+        while batch < 64 {
+            let op = disp_poll(msg);
+            if op < 0 {
+                print_str("desktop: display server gone, exiting\r\n");
+                exit(0);
+            }
+            if op == 0 {
+                break;
+            }
+            batch += 1;
+            if op == 8 {
+                // Mouse: u32 win, i16 x, i16 y, u8 buttons, u8 kind.
+                let x = get_i16(msg, 5) as i32;
+                let y = get_i16(msg, 7) as i32;
+                let kind = peek(msg, 10) as usize;
+                if kind == 1 {
+                    on_click(a, &mut fb, &font, &theme, win, x, y);
+                    redraw = true;
+                } else if kind == 0 {
+                    if fg(a, F_DRAG) != 0 {
+                        on_drag(a, x, y);
+                        redraw = true;
+                    }
+                } else if kind == 2 {
+                    fs(a, F_PRESSED, 0);
+                    fs(a, F_DRAG, 0);
+                    redraw = true;
+                } else if kind == 3 {
+                    let hit = hit_test(a, x, y);
+                    let hover = if hit == 99 { 0usize } else { hit };
+                    if hover != fg(a, F_HOVER) {
+                        mark_dirty_ctrl(a, fg(a, F_HOVER));
+                        fs(a, F_HOVER, hover);
+                        mark_dirty_ctrl(a, hover);
+                        redraw = true;
+                    }
+                }
+            } else if op == 9 {
+                // Key: u32 win, u32 keycode, u8 kind. All codes
+                // are routed to the focused control.
+                let key = get_u32(msg, 5);
+                on_key(a, &mut fb, &font, &theme, win, key);
+                redraw = true;
+            } else if op == 10 {
+                print_str("desktop: close requested, exiting\r\n");
+                exit(0);
+            }
+        }
+        if fg(a, F_SCREEN) == 1 && term_poll(a) {
+            if fg(a, F_ACTIVE_APP) == 2 {
+                mark_dirty_ctrl(a, C_TERM_OUT);
+            }
+            redraw = true;
+        }
+        if fg(a, F_SCREEN) == 2 && fg(a, F_SETUP_BUSY) == 0 {
+            // Setup may be completed on the console instead.
+            let now = ticks();
+            if now - fg(a, F_SETUP_POLL) >= 100 {
+                fs(a, F_SETUP_POLL, now);
+                if !su_setup_needed(a + B_SU_WORK) {
+                    zero_buf(a + B_SU_ROOTPASS, 128);
+                    zero_buf(a + B_SU_ROOTCONF, 128);
+                    zero_buf(a + B_SU_USERPASS, 128);
+                    zero_buf(a + B_SU_USERCONF, 128);
+                    fs(a, F_SCREEN, 0);
+                    fs(a, F_FOCUS, C_USERNAME);
+                    print_str("desktop: setup completed externally, sign-in screen up\r\n");
+                    redraw = true;
+                }
+            }
+        }
+        if fg(a, F_SCREEN) == 1 {
+            let sec = time_now();
+            if sec != fg(a, F_CLOCK_SEC) {
+                fs(a, F_CLOCK_SEC, sec);
+                mark_dirty(a, 700, 728, 324, 40);
+                redraw = true;
+            }
+        }
+        if redraw {
+            if fg(a, F_SCREEN) != fg(a, F_LAST_SCREEN) {
+                // Screen transition: full repaint.
+                fs(a, F_LAST_SCREEN, fg(a, F_SCREEN));
+                clear_dirty(a);
+                draw_all(a, &mut fb, &font, &theme);
+                present(&fb, win);
+            } else {
+                draw_all(a, &mut fb, &font, &theme);
+                present_regions(a, &fb, win);
+            }
+        } else {
+            sleep_ms(10);
+        }
+    }
+}

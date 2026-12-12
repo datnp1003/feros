@@ -22,7 +22,7 @@ freestanding mode.
 | **Network** | Ethernet, ARP, IPv4, IPv6 (link-local), ICMP, UDP, TCP, DHCP client, DNS resolver, firewall, fail2ban |
 | **Services** | Supervisor (`/etc/services/*.svc`), cron, users + login, `ferra-pkg`, A/B kernel slots |
 | **Servers** | `httpd` (static files, routing, JSON), `httpsd` (TLS 1.3), `sshd` (password auth) |
-| **Desktop** | Display server/compositor, widget toolkit, desktop shell, GUI apps |
+| **Desktop** | Display server/compositor, widget toolkit, sign-in + first-time setup, Inter font with Vietnamese glyphs, Files/Terminal/Settings |
 
 ## Editions
 
@@ -103,7 +103,7 @@ so: edit `user/src/` or `tools/prelude.fer`, not the generated file.
 
 - No UEFI or real-hardware boot yet (QEMU only)
 - Single CPU; fixed 1024×768 display; no 3D acceleration
-- Passwords use salted iterated SHA-256, not Argon2id yet
+- Passwords use Argon2id (m=8 MiB, t=2 — below OWASP while QEMU TCG is the test target)
 - QEMU user networking drops guest UDP on some hosts; UDP gates use a socket peer
 
 ## License

@@ -1,0 +1,235 @@
+// terminal.fer — Terminal app window of the desktop shell.
+// Included into gui/desktop/desktop.fer by tools/gen-user.py;
+// shares the shell state arena (see gui/desktop/desktop.body.fer).
+
+fn term_push_line(a: usize) {
+    let mut count = fg(a, F_TERM_LINES);
+    if count >= 200 {
+        // Shift scrollback up by one line.
+        let mut i: usize = 0;
+        while i < 19104 {
+            poke(a + B_TERM_LINES, i, peek(a + B_TERM_LINES, i + 96));
+            i += 1;
+        }
+        count = 199;
+    }
+    let dst = a + B_TERM_LINES + count * 96;
+    let mut k: usize = 0;
+    while k < 96 {
+        poke(dst, k, peek(a + B_TERM_CUR, k));
+        k += 1;
+    }
+    fs(a, F_TERM_LINES, count + 1);
+    zero_buf(a + B_TERM_CUR, 96);
+    fs(a, F_TERM_COL, 0);
+}
+
+fn term_feed(a: usize, buf: usize, len: usize) {
+    let mut i: usize = 0;
+    while i < len {
+        let b = peek(buf, i);
+        if b == 10u8 {
+            term_push_line(a);
+        } else if b == 13u8 {
+            fs(a, F_TERM_COL, 0);
+        } else if b == 8u8 || b == 127u8 {
+            if fg(a, F_TERM_COL) > 0 {
+                fs(a, F_TERM_COL, fg(a, F_TERM_COL) - 1);
+                poke(a + B_TERM_CUR, fg(a, F_TERM_COL), 32u8);
+            }
+        } else if b == 9u8 {
+            let mut col = fg(a, F_TERM_COL);
+            let next = col + (4usize - col % 4);
+            while col < next && col < 92 {
+                poke(a + B_TERM_CUR, col, 32u8);
+                col += 1;
+            }
+            fs(a, F_TERM_COL, col);
+        } else if b >= 32u8 && b < 127u8 {
+            let col = fg(a, F_TERM_COL);
+            if col >= 92 {
+                term_push_line(a);
+            }
+            let c2 = fg(a, F_TERM_COL);
+            poke(a + B_TERM_CUR, c2, b);
+            poke(a + B_TERM_CUR, c2 + 1, 0u8);
+            fs(a, F_TERM_COL, c2 + 1);
+        }
+        i += 1;
+    }
+    if fg(a, F_TERM_FOLLOW) == 1 {
+        let total = fg(a, F_TERM_LINES) + 1;
+        if total > 28 {
+            fs(a, F_TERM_SCROLL, total - 28);
+        } else {
+            fs(a, F_TERM_SCROLL, 0);
+        }
+    }
+}
+
+fn term_start(a: usize) {
+    fs(a, F_TERM_STATE, 1); // Starting...
+    // Unique pipe name per session.
+    let name = a + B_EXEC + 256;
+    let mut off = buf_put_str(name, 0, "term-");
+    off = put_num(name, off, fg(a, F_UID));
+    poke(name, off, 45u8);
+    off += 1;
+    poke(name, off, 0u8);
+    off = put_num(name, off, ticks() % 100000);
+    let lep = sys_call(SYS_PIPE, 0, name, 0);
+    if lep < 0 {
+        fs(a, F_TERM_STATE, 3);
+        print_str("desktop: terminal listen failed\r\n");
+        return;
+    }
+    fs(a, F_TERM_LISTEN, lep as usize + 1);
+    // argv: sh --stdio-pipe <name>
+    let s0 = a + B_EXEC + 64;
+    let s1 = a + B_EXEC + 128;
+    let _a0 = buf_put_str(s0, 0, "sh");
+    let _a1 = buf_put_str(s1, 0, "--stdio-pipe");
+    write_u64(a + B_EXEC, s0 as u64);
+    write_u64(a + B_EXEC + 8, s1 as u64);
+    write_u64(a + B_EXEC + 16, name as u64);
+    let path = a + B_EXEC + 192;
+    let _pp = buf_put_str(path, 0, "/bin/sh");
+    let mut id = sys_call(SYS_EXEC, path, a + B_EXEC, 3);
+    let mut tries: usize = 0;
+    while id == -11 && tries < 100 {
+        sleep_ms(20);
+        id = sys_call(SYS_EXEC, path, a + B_EXEC, 3);
+        tries += 1;
+    }
+    if id < 0 {
+        fs(a, F_TERM_STATE, 3);
+        let _c = pipe_close(lep as usize);
+        fs(a, F_TERM_LISTEN, 0);
+        print_str("desktop: terminal exec failed\r\n");
+        return;
+    }
+    fs(a, F_TERM_TASK, id as usize);
+    print_str("desktop: terminal shell task=");
+    print_num(id as usize);
+    print_str("\r\n");
+}
+
+fn term_poll(a: usize) -> bool {
+    let state = fg(a, F_TERM_STATE);
+    if state == 1 && fg(a, F_TERM_LISTEN) != 0 {
+        let ep = pipe_accept(fg(a, F_TERM_LISTEN) - 1);
+        if ep >= 0 {
+            fs(a, F_TERM_EP, ep as usize + 1);
+            let _c = pipe_close(fg(a, F_TERM_LISTEN) - 1);
+            fs(a, F_TERM_LISTEN, 0);
+            fs(a, F_TERM_STATE, 2);
+            print_str("desktop: terminal connected\r\n");
+            return true;
+        }
+        return false;
+    }
+    if state == 2 && fg(a, F_TERM_EP) != 0 {
+        let ep = fg(a, F_TERM_EP) - 1;
+        let n = sys_call(SYS_PIPE, 4, ep | (1024usize << 8), a + B_TEMP);
+        if n == 0 {
+            fs(a, F_TERM_STATE, 3);
+            fs(a, F_TERM_EP, 0);
+            print_str("desktop: terminal shell exited\r\n");
+            return true;
+        }
+        if n > 0 {
+            term_feed(a, a + B_TEMP, n as usize);
+            return true;
+        }
+    }
+    false
+}
+
+fn term_send_line(a: usize) {
+    if fg(a, F_TERM_STATE) != 2 || fg(a, F_TERM_EP) == 0 {
+        return;
+    }
+    let ep = fg(a, F_TERM_EP) - 1;
+    let len = buf_len(a + B_TERM_INPUT);
+    poke(a + B_TERM_INPUT, len, 10u8);
+    let _r = pipe_send_all(ep, a + B_TERM_INPUT, len + 1);
+    print_str("desktop: terminal sent line len=");
+    print_num(len);
+    print_str("\r\n");
+    zero_buf(a + B_TERM_INPUT, 256);
+    fs(a, F_TERM_FOLLOW, 1);
+}
+
+fn draw_terminal(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
+    draw_window_frame(a, &mut *fb, font, theme, 0, "Terminal");
+    let r = ctrl_rect(a, C_TERM_OUT);
+    let x = rect_x(r);
+    let y = rect_y(r);
+    fb_fill_rect(&mut *fb, x, y, 752, 460, theme.input_bg);
+    fb_rect(&mut *fb, x, y, 752, 460, theme.input_border);
+    if fg(a, F_FOCUS) == C_TERM_OUT {
+        fb_rect(&mut *fb, x + 1, y + 1, 750, 458, rgb(255, 255, 255));
+    }
+    let state = fg(a, F_TERM_STATE);
+    if state == 1 {
+        inter_text_sz(&mut *fb, font, x + 8, y + 8, "Starting...", theme.text_fg, 1);
+    } else if state == 3 {
+        inter_text_sz(
+            &mut *fb,
+            font,
+            x + 8,
+            y + 8,
+            "Shell unavailable",
+            theme.accent,
+            1,
+        );
+    }
+    let lines = fg(a, F_TERM_LINES);
+    let total = lines + 1; // + current partial line (prompt)
+    let scroll = fg(a, F_TERM_SCROLL);
+    let mut row: usize = 0;
+    while row < 28 && scroll + row < total {
+        let idx = scroll + row;
+        let p = if idx < lines {
+            a + B_TERM_LINES + idx * 96
+        } else {
+            a + B_TERM_CUR
+        };
+        draw_buf_mono(
+            &mut *fb,
+            font,
+            x + 8,
+            y + 8 + (row as i32) * 16,
+            p,
+            92,
+            theme.text_fg,
+        );
+        row += 1;
+    }
+    draw_scrollbar(
+        &mut *fb,
+        theme,
+        x + 744,
+        y,
+        460,
+        total,
+        28,
+        scroll,
+    );
+    draw_input(a, &mut *fb, font, theme, C_TERM_IN, a + B_TERM_INPUT, false);
+}
+
+fn term_scroll_by(a: usize, delta: i32) {
+    let total = fg(a, F_TERM_LINES) + 1;
+    let max_off = if total > 28 { total - 28 } else { 0 };
+    let mut off = fg(a, F_TERM_SCROLL) as i32 + delta;
+    if off < 0 {
+        off = 0;
+    }
+    if off > max_off as i32 {
+        off = max_off as i32;
+    }
+    fs(a, F_TERM_SCROLL, off as usize);
+    fs(a, F_TERM_FOLLOW, if off as usize >= max_off { 1 } else { 0 });
+}
+

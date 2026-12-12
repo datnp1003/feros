@@ -25,7 +25,8 @@
 #      from the declaration (edition name, networking on/off, httpd
 #      autostart on/off). Ferra compiles the generated source, so
 #      the declaration genuinely selects what the kernel runs.
-#   3. Only the declared user packages are built (user/*.fer).
+#   3. Only the declared packages are built (user/*.fer for CLI,
+#      gui/ + tests/guitest/ for GUI programs).
 #   4. tools/mkferfs.py assembles the FerFS disk with only the
 #      declared packages plus /etc/edition (the manifest).
 #   5. scripts/make-iso.sh assembles the GRUB ISO (skipped with a warning
@@ -47,7 +48,7 @@
 # fails AFTER emitting the .s — tolerated only when a fresh .s was
 # emitted and those are the only undefined references. User
 # programs are built the same way and linked at 0x2000000 with
-# user/<name>-gnu.ld; Ferra's own link output is discarded.
+# <dir>/<name>-gnu.ld; Ferra's own link output is discarded.
 set -e
 cd "$(dirname "$0")/.."
 FERRA="${FERRA:-$HOME/workspace/work/ferra-lang/release/ferra-4.5.0-linux-x86_64}"
@@ -117,10 +118,17 @@ for pkg in $EDITION_PACKAGES; do
         continue
     fi
     set +e
-    "$FERRA" build "user/$pkg.fer" --target freestanding-x86_64 --emit-asm --output "$OUT/$pkg" > "$OUT/$pkg-build.log" 2>&1
+    case "$pkg" in
+        desktop) pkg_dir="gui/desktop" ;;
+        display-server) pkg_dir="gui/display-server" ;;
+        gui-apps) pkg_dir="gui/apps" ;;
+        guitest) pkg_dir="tests/guitest" ;;
+        *) pkg_dir="user" ;;
+    esac
+    "$FERRA" build "$pkg_dir/$pkg.fer" --target freestanding-x86_64 --emit-asm --output "$OUT/$pkg" > "$OUT/$pkg-build.log" 2>&1
     PKG_CODE=$?
     set -e
-    if [ "$PKG_CODE" -ne 0 ] || [ ! -f "$OUT/$pkg.s" ] || [ "$OUT/$pkg.s" -ot "user/$pkg.fer" ]; then
+    if [ "$PKG_CODE" -ne 0 ] || [ ! -f "$OUT/$pkg.s" ] || [ "$OUT/$pkg.s" -ot "$pkg_dir/$pkg.fer" ]; then
         echo "Ferra $pkg build failed:"
         cat "$OUT/$pkg-build.log"
         exit 1
@@ -131,7 +139,7 @@ for pkg in $EDITION_PACKAGES; do
         httpsd|sshd|cryptotest|desktop|gui-apps) python3 tools/patch-alloc.py "$OUT/$pkg.s" ;;
     esac
     as "$OUT/$pkg.s" -o "$OUT/$pkg.o"
-    ld -T "user/$pkg-gnu.ld" "$OUT/$pkg.o" -o "$OUT/$pkg.elf"
+    ld -T "$pkg_dir/$pkg-gnu.ld" "$OUT/$pkg.o" -o "$OUT/$pkg.elf"
     # The loader only reads PT_LOAD, so strip the symbol table
     # (keeps every package under the FerFS max file size).
     strip "$OUT/$pkg.elf"

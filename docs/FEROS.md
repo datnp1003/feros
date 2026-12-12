@@ -614,11 +614,15 @@ written and tested on Linux.
 > Status: **implemented in Phase C** (see PHASE-C.md): per-process
 > uid/gid, `/etc/passwd` + `/etc/shadow`, login/useradd/passwd,
 > per-file owner/group/mode with VFS checks, httpd running as
-> `www` (uid 80). Password hashing is `feros1` (salted iterated
-> SHA-256, 20,000 iterations) — **not Argon2id yet**; the
-> argon2/bcrypt-class requirement below remains the target.
-> A disk with no ordinary users and no root password still boots
-> straight to the embedded root shell (recovery path, §10.1).
+> `www` (uid 80). Password hashing is Argon2id (RFC 9106,
+> pure Ferra with Blake2b, PHC string format in
+> `/etc/shadow`; parameters and migration from the Phase C
+> `feros1` scheme in §10.2), satisfying the
+> argon2/bcrypt-class requirement below.
+> A disk with no ordinary users and no root password now runs
+> first-time setup before login/sign-in (docs/SETUP.md,
+> 2026-12-12); the embedded root shell remains the recovery
+> path when /bin/setup is not installed (§10.1).
 
 ### 10.1 Single-user first
 
@@ -638,8 +642,33 @@ written and tested on Linux.
   gid, home directory, shell) and `/etc/shadow` (password hashes,
   readable only by the kernel/root). **Passwords are never stored
   in plaintext** — only a salted hash. The hashing algorithm is
-  undecided (§15); it must be a slow, salted password hash
-  (argon2/bcrypt class), not a fast general hash.
+  **Argon2id** (RFC 9106 v=19, implemented in pure Ferra in the
+  kernel including Blake2b; verified against the RFC 9106 §5.3
+  test vector at every boot), stored in PHC string format:
+  `name:$argon2id$v=19$m=8192,t=2,p=1$<salt>$<tag>` (base64,
+  no padding; 16-byte salt from the `SYS_GETRANDOM` source —
+  RDRAND when present, documented xorshift fallback otherwise —
+  32-byte tag, constant-time comparison, password buffers
+  zeroed after use). Parameters: m = 8 MiB, t = 2, p = 1
+  (single-CPU kernel, so extra lanes would only serialise;
+  memory is PMM-allocated in 64 KiB chunks and zeroed before
+  freeing, not taken from the desktop/user heap). This is
+  below the RFC 9106 second profile (64 MiB, t = 3, p = 4)
+  and the OWASP floor (~19 MiB, t = 2): under QEMU TCG the
+  naive Ferra codegen measured ~56 s wall-clock for one
+  16 MiB/t = 3 hash on the gate host, so 8 MiB/t = 2 is the
+  TCG-acceptable compromise, to be raised (parameters are
+  stored per entry) on real hardware. Stored
+  parameters are honoured on verify within bounds
+  (m ≤ 32 MiB, t ≤ 10, p ≤ 4, m·t ≤ 131072) so a crafted
+  shadow line cannot force unbounded work. Setup, login,
+  passwd, useradd, SSH password auth and desktop sign-in all
+  go through the kernel (`SYS_AUTH`/`SYS_SETPASS`), so they
+  all use Argon2id. Legacy Phase C `feros1` entries (salted
+  iterated SHA-256) still verify once and are **upgraded to
+  Argon2id on successful login**; no new `feros1` hashes are
+  written. Unknown/locked users burn a full Argon2id verify
+  to blunt timing probing.
 - **Commands:** `login` (authenticate a user at the console and
   start their shell) and `useradd` (create an account: allocate
   uid/gid, create the home directory under `/home`, set the
@@ -943,8 +972,9 @@ after F8, not part of any phase above.
   undecided.
 - Boot time and RAM targets in §4.5.1 are goals, not measured
   results; confirm them once F1 boots.
-- User management details (§10): password hashing algorithm,
-  session model — undecided.
+- User management details (§10): password hashing is decided
+  (Argon2id, §10.2); session model beyond login/logout —
+  undecided.
 - GPU (§12.2): virtio-gpu first on QEMU is decided; real-hardware
   GPU drivers come later and only for hardware Dat actually has.
 - Packages / services / cron (§11.2) and partitions / mounts

@@ -1,0 +1,577 @@
+// inter — proportional anti-aliased text rendering from the
+// pre-rendered Inter glyph atlas (gui/ui/inter-atlas.fer, generated
+// by tools/gen-inter-atlas.py from Inter 4.1, SIL OFL 1.1; see
+// gui/ui/Inter-LICENSE.txt).  A full TrueType rasterizer in Ferra is
+// out of scope: glyphs are rendered once at build time on the host
+// and shipped as alpha bitmaps (hex text in the atlas source, so no
+// binary asset needs committing); this file alpha-blends them.
+//
+// Sizes: 0 small 11px Regular, 1 body 13px Regular,
+// 2 body-semibold 13px SemiBold, 3 big-semibold 16px SemiBold,
+// 4 title 20px SemiBold.  Charset: 230 glyphs -- .notdef, printable
+// ASCII 32..126 and 134 precomposed Vietnamese codepoints (Latin-1
+// tone vowels, A-breve/D-stroke/I-tilde/U-tilde/O-horn/U-horn,
+// U+1EA0..U+1EF9).  All text entry points take UTF-8 (string
+// literals and arena buffers alike; Ferra strings are byte-indexed)
+// and decode it here, so every shell text path -- sign-in, setup
+// wizard, launcher, Files, Settings, taskbar -- renders Vietnamese
+// filenames/usernames without per-call-site changes.  Unsupported
+// codepoints and invalid UTF-8 bytes draw as .notdef (glyph 0).
+// Combining marks are not in the atlas: decomposed (NFD) text
+// shows the base letter plus .notdef per mark; precomposed (NFC)
+// text renders correctly.  There is no input method (Telex/VNI)
+// and the keyboard delivers ASCII only, so Vietnamese text arrives
+// via filenames, /etc/passwd and pre-existing files, not typing.
+//
+// Decoded codepoints+alpha+metrics live in a caller-provided arena
+// buffer (INTER_ARENA_BYTES from the generated atlas, ~131.5 KB)
+// via peek/poke, matching the rest of the shell.
+// Two Ferra pitfalls found while bringing this up (2026-12-12,
+// desktop respawn loop, USER FAULT in the allocator): a "+"
+// concat chain of ~270 hex chunks corrupted the heap, so the
+// atlas uses single long string literals; and passing &&str
+// where &str is expected compiles but reads garbage.
+//
+// The 8x8 bitmap font (toolkit font_default) is kept only where a
+// monospace look is intended: Terminal output/scrollback (ASCII).
+
+const INTER_SMALL: i32 = 0;
+const INTER_BODY: i32 = 1;
+const INTER_BODY_SEMI: i32 = 2;
+const INTER_BIG_SEMI: i32 = 3;
+const INTER_TITLE: i32 = 4;
+// INTER_ARENA_BYTES is emitted by the generator into
+// inter-atlas.fer (codepoints + 5 * (metrics + alpha)).
+
+struct InterFonts {
+    base: usize, // arena: [codepoints 2*N][per size metrics+alpha]
+    mono: Font, // 8x8 bitmap, Terminal only
+}
+
+fn inter_hex_val(c: char) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0') as i32;
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a') as i32 + 10;
+    }
+    return 0;
+}
+
+// Hex-decode into arena at dst; returns bytes written.
+fn inter_decode_into(hex: &str, dst: usize) -> usize {
+    let mut n: usize = 0;
+    let mut i = 0;
+    while i + 1 < hex.len() {
+        let hi = inter_hex_val(hex[i]);
+        let lo = inter_hex_val(hex[i + 1]);
+        poke(dst, n, (hi * 16 + lo) as u8);
+        n += 1;
+        i += 2;
+    }
+    n
+}
+
+fn inter_metrics_len() -> usize {
+    (inter_glyph_count() * 7) as usize
+}
+
+fn inter_codepoints_len() -> usize {
+    (inter_glyph_count() * 2) as usize
+}
+
+fn inter_alpha_len(size: i32) -> usize {
+    if size == 0 {
+        return inter_alpha_len_0() as usize;
+    }
+    if size == 1 {
+        return inter_alpha_len_1() as usize;
+    }
+    if size == 2 {
+        return inter_alpha_len_2() as usize;
+    }
+    if size == 3 {
+        return inter_alpha_len_3() as usize;
+    }
+    inter_alpha_len_4() as usize
+}
+
+// Arena offset of a size's metrics block.
+fn inter_size_off(size: i32) -> usize {
+    let mut off = inter_codepoints_len();
+    let mut s: i32 = 0;
+    while s < size {
+        off += inter_metrics_len() + inter_alpha_len(s);
+        s += 1;
+    }
+    off
+}
+
+fn inter_ascent(size: i32) -> i32 {
+    if size == 0 {
+        return inter_ascent_0() as i32;
+    }
+    if size == 1 {
+        return inter_ascent_1() as i32;
+    }
+    if size == 2 {
+        return inter_ascent_2() as i32;
+    }
+    if size == 3 {
+        return inter_ascent_3() as i32;
+    }
+    inter_ascent_4() as i32
+}
+
+fn inter_descent(size: i32) -> i32 {
+    if size == 0 {
+        return inter_descent_0() as i32;
+    }
+    if size == 1 {
+        return inter_descent_1() as i32;
+    }
+    if size == 2 {
+        return inter_descent_2() as i32;
+    }
+    if size == 3 {
+        return inter_descent_3() as i32;
+    }
+    inter_descent_4() as i32
+}
+
+// Decode the whole atlas once at startup into the arena buffer
+// at `base` (INTER_ARENA_BYTES).
+fn inter_fonts(base: usize) -> InterFonts {
+    let mlen = inter_metrics_len();
+    let _cp = inter_decode_into(inter_codepoints(), base);
+    let mut off = inter_size_off(0);
+    let _a = inter_decode_into(inter_metrics_0(), base + off);
+    let _b = inter_decode_into(inter_alpha_0(), base + off + mlen);
+    off = inter_size_off(1);
+    let _c = inter_decode_into(inter_metrics_1(), base + off);
+    let _d = inter_decode_into(inter_alpha_1(), base + off + mlen);
+    off = inter_size_off(2);
+    let _e = inter_decode_into(inter_metrics_2(), base + off);
+    let _f = inter_decode_into(inter_alpha_2(), base + off + mlen);
+    off = inter_size_off(3);
+    let _g = inter_decode_into(inter_metrics_3(), base + off);
+    let _h = inter_decode_into(inter_alpha_3(), base + off + mlen);
+    off = inter_size_off(4);
+    let _i = inter_decode_into(inter_metrics_4(), base + off);
+    let _j = inter_decode_into(inter_alpha_4(), base + off + mlen);
+    return InterFonts { base: base, mono: font_default() };
+}
+
+// ---- UTF-8 decoding ----
+// Packed result: (codepoint + 1) * 8 + byte_len, so an invalid
+// byte decodes as codepoint -1 with byte_len 1 (drawn .notdef,
+// resync at the next byte).  Overlong forms, surrogates and
+// values above U+10FFFF are invalid.  `avail` bounds how many of
+// b0..b3 are real input bytes (string end / NUL terminator).
+
+fn inter_utf8_pack(cp: i32, len: i32) -> i32 {
+    (cp + 1) * 8 + len
+}
+
+fn inter_utf8_cp(packed: i32) -> i32 {
+    packed / 8 - 1
+}
+
+fn inter_utf8_len(packed: i32) -> i32 {
+    packed % 8
+}
+
+fn inter_utf8_cont(b: i32) -> bool {
+    b >= 128 && b < 192
+}
+
+fn inter_utf8_decode(b0: i32, b1: i32, b2: i32, b3: i32, avail: i32) -> i32 {
+    if avail <= 0 || b0 == 0 {
+        return inter_utf8_pack(-1, 1);
+    }
+    if b0 < 128 {
+        return inter_utf8_pack(b0, 1);
+    }
+    if b0 >= 194 && b0 < 224 {
+        if avail >= 2 && inter_utf8_cont(b1) {
+            return inter_utf8_pack((b0 & 31) * 64 + (b1 & 63), 2);
+        }
+        return inter_utf8_pack(-1, 1);
+    }
+    if b0 >= 224 && b0 < 240 {
+        // E0: b1 >= A0 (no overlong); ED: b1 <= 9F (no surrogates).
+        let lo = if b0 == 224 { 160 } else { 128 };
+        let hi = if b0 == 237 { 159 } else { 191 };
+        if avail >= 3 && b1 >= lo && b1 <= hi && inter_utf8_cont(b2) {
+            return inter_utf8_pack(
+                (b0 & 15) * 4096 + (b1 & 63) * 64 + (b2 & 63),
+                3,
+            );
+        }
+        return inter_utf8_pack(-1, 1);
+    }
+    if b0 >= 240 && b0 < 245 {
+        // F0: b1 >= 90 (no overlong); F4: b1 <= 8F (<= U+10FFFF).
+        let lo = if b0 == 240 { 144 } else { 128 };
+        let hi = if b0 == 244 { 143 } else { 191 };
+        if avail >= 4 && b1 >= lo && b1 <= hi
+            && inter_utf8_cont(b2) && inter_utf8_cont(b3)
+        {
+            return inter_utf8_pack(
+                (b0 & 7) * 262144 + (b1 & 63) * 4096
+                    + (b2 & 63) * 64 + (b3 & 63),
+                4,
+            );
+        }
+        return inter_utf8_pack(-1, 1);
+    }
+    inter_utf8_pack(-1, 1)
+}
+
+// Decode the codepoint at byte offset i of a string.
+fn inter_str_decode(s: &str, i: i32) -> i32 {
+    let avail = s.len() - i;
+    let b0 = s[i] as i32;
+    let mut b1 = 0;
+    let mut b2 = 0;
+    let mut b3 = 0;
+    if avail >= 2 {
+        b1 = s[i + 1] as i32;
+    }
+    if avail >= 3 {
+        b2 = s[i + 2] as i32;
+    }
+    if avail >= 4 {
+        b3 = s[i + 3] as i32;
+    }
+    inter_utf8_decode(b0, b1, b2, b3, avail)
+}
+
+// Decode the codepoint at byte offset i of a NUL-terminated arena
+// buffer, reading at most `max` bytes from i (max < 0: to the NUL).
+// Never reads past the NUL terminator.
+fn inter_buf_decode(buf: usize, i: i32, max: i32) -> i32 {
+    let b0 = peek(buf, i as usize) as i32;
+    if b0 == 0 {
+        return inter_utf8_pack(-1, 1);
+    }
+    let mut avail = 1;
+    let mut b1 = 0;
+    let mut b2 = 0;
+    let mut b3 = 0;
+    if max < 0 || max >= 2 {
+        b1 = peek(buf, (i + 1) as usize) as i32;
+        if b1 != 0 {
+            avail = 2;
+            if max < 0 || max >= 3 {
+                b2 = peek(buf, (i + 2) as usize) as i32;
+                if b2 != 0 {
+                    avail = 3;
+                    if max < 0 || max >= 4 {
+                        b3 = peek(buf, (i + 3) as usize) as i32;
+                        if b3 != 0 {
+                            avail = 4;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    inter_utf8_decode(b0, b1, b2, b3, avail)
+}
+
+// Byte length of the codepoint starting at buf (1 if invalid/NUL).
+fn inter_buf_next_len(buf: usize) -> usize {
+    inter_utf8_len(inter_buf_decode(buf, 0, -1)) as usize
+}
+
+// Byte length of the last codepoint in buf[0..len] (for Backspace:
+// delete a whole character, never half a UTF-8 sequence).
+fn inter_utf8_prev_len(buf: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let mut back: usize = 1;
+    while back < len && back < 4 {
+        let b = peek(buf, len - back) as i32;
+        if b < 128 || b >= 192 {
+            break;
+        }
+        back += 1;
+    }
+    back
+}
+
+// Shorten len so buf[0..len] does not end mid-UTF-8-sequence
+// (truncation into fixed-size name/line buffers).
+fn inter_utf8_trim(buf: usize, len: usize) -> usize {
+    let mut i: usize = 0;
+    while i < len {
+        let b0 = peek(buf, i) as i32;
+        let want = if b0 >= 240 && b0 < 245 {
+            4usize
+        } else if b0 >= 224 && b0 < 240 {
+            3usize
+        } else if b0 >= 194 && b0 < 224 {
+            2usize
+        } else {
+            1usize
+        };
+        if want > 1 && i + want > len {
+            // Truncated sequence at the cut: drop it whole.
+            // (Genuinely invalid bytes stay; they draw .notdef.)
+            let mut cont = true;
+            let mut k: usize = 1;
+            while i + k < len {
+                if !inter_utf8_cont(peek(buf, i + k) as i32) {
+                    cont = false;
+                }
+                k += 1;
+            }
+            if cont {
+                return i;
+            }
+        }
+        i += inter_utf8_len(
+            inter_buf_decode(buf, i as i32, (len - i) as i32),
+        ) as usize;
+    }
+    len
+}
+
+// Number of codepoints in a NUL-terminated buffer (masked-input
+// star count: one '*' per character, not per byte).
+fn inter_buf_chars(buf: usize) -> i32 {
+    let mut n = 0;
+    let mut i = 0;
+    loop {
+        if peek(buf, i as usize) == 0u8 {
+            break;
+        }
+        i += inter_utf8_len(inter_buf_decode(buf, i, -1));
+        n += 1;
+    }
+    n
+}
+
+// Glyph index for a codepoint: binary search the sorted atlas
+// codepoint table; anything missing (or invalid, cp < 0) is
+// glyph 0, .notdef.
+fn inter_glyph(fonts: &InterFonts, cp: i32) -> i32 {
+    if cp <= 0 {
+        return 0;
+    }
+    let mut lo = 0;
+    let mut hi = inter_glyph_count() as i32 - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let v = peek(fonts.base, (mid * 2) as usize) as i32
+            + (peek(fonts.base, (mid * 2 + 1) as usize) as i32) * 256;
+        if v == cp {
+            return mid;
+        }
+        if v < cp {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    0
+}
+
+// One metrics byte: field 0 advance, 1 bearing_x+8,
+// 2 bearing_y+32, 3 width, 4 height, 5/6 alpha offset lo/hi.
+fn inter_metric(fonts: &InterFonts, size: i32, glyph: i32, field: i32) -> i32 {
+    let off = inter_size_off(size) + (glyph * 7 + field) as usize;
+    peek(fonts.base, off) as i32
+}
+
+fn inter_advance(fonts: &InterFonts, size: i32, cp: i32) -> i32 {
+    inter_metric(fonts, size, inter_glyph(fonts, cp), 0)
+}
+
+// Pixel width of a UTF-8 string at a size (sum of advances; no
+// kerning — advances were rounded per glyph at generation time).
+fn inter_width(fonts: &InterFonts, size: i32, s: &str) -> i32 {
+    let mut w = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let packed = inter_str_decode(s, i);
+        w += inter_advance(fonts, size, inter_utf8_cp(packed));
+        i += inter_utf8_len(packed);
+    }
+    return w;
+}
+
+// Pixel width of the first n bytes of an arena buffer (caret and
+// clipping math for inputs).  Buffer is NUL-terminated; stops early.
+fn inter_buf_width(fonts: &InterFonts, size: i32, buf: usize, n: i32) -> i32 {
+    let mut w = 0;
+    let mut i = 0;
+    while i < n {
+        if peek(buf, i as usize) == 0u8 {
+            break;
+        }
+        let packed = inter_buf_decode(buf, i, n - i);
+        w += inter_advance(fonts, size, inter_utf8_cp(packed));
+        i += inter_utf8_len(packed);
+    }
+    return w;
+}
+
+fn inter_line_height(fonts: &InterFonts, size: i32) -> i32 {
+    inter_ascent(size) + inter_descent(size)
+}
+
+// Draw one glyph (by codepoint) with its pen origin at
+// (x, baseline), alpha blending fg over whatever is already in
+// the framebuffer.  Respects the framebuffer clip rect.
+fn inter_draw_glyph(
+    fb: &mut Fb,
+    fonts: &InterFonts,
+    size: i32,
+    x: i32,
+    baseline: i32,
+    cp: i32,
+    fg: u32,
+) {
+    let g = inter_glyph(fonts, cp);
+    let bx = inter_metric(fonts, size, g, 1) - 8;
+    let by = inter_metric(fonts, size, g, 2) - 32;
+    let gw = inter_metric(fonts, size, g, 3);
+    let gh = inter_metric(fonts, size, g, 4);
+    let off = inter_metric(fonts, size, g, 5)
+        + inter_metric(fonts, size, g, 6) * 256;
+    if gw <= 0 || gh <= 0 {
+        return;
+    }
+    let alpha_base = fonts.base + inter_size_off(size) + inter_metrics_len();
+    let fr = ((fg >> 16) & 255u32) as i32;
+    let fg_g = ((fg >> 8) & 255u32) as i32;
+    let fb_b = (fg & 255u32) as i32;
+    let mut row = 0;
+    while row < gh {
+        let py = baseline + by + row;
+        if py >= fb.cy && py < fb.cy + fb.ch {
+            let mut col = 0;
+            while col < gw {
+                let a = peek(alpha_base, (off + row * gw + col) as usize) as i32;
+                if a > 0 {
+                    let px = x + bx + col;
+                    if px >= fb.cx && px < fb.cx + fb.cw {
+                        let idx = py * fb.w + px;
+                        if a == 255 {
+                            fb.px[idx] = fg & MASK32;
+                        } else {
+                            let dst = fb.px[idx];
+                            let dr = ((dst >> 16) & 255u32) as i32;
+                            let dg = ((dst >> 8) & 255u32) as i32;
+                            let db = (dst & 255u32) as i32;
+                            let ia = 255 - a;
+                            let r = (fr * a + dr * ia) / 255;
+                            let gg = (fg_g * a + dg * ia) / 255;
+                            let b = (fb_b * a + db * ia) / 255;
+                            fb.px[idx] = rgb(r, gg, b);
+                        }
+                    }
+                }
+                col += 1;
+            }
+        }
+        row += 1;
+    }
+}
+
+// Draw a UTF-8 string with its top at y (baseline = y + ascent),
+// like fb_text.  Returns the pixel width drawn.
+fn inter_text(
+    fb: &mut Fb,
+    fonts: &InterFonts,
+    size: i32,
+    x: i32,
+    y: i32,
+    s: &str,
+    fg: u32,
+) -> i32 {
+    let baseline = y + inter_ascent(size);
+    let mut pen = x;
+    let mut i = 0;
+    while i < s.len() {
+        let packed = inter_str_decode(s, i);
+        let cp = inter_utf8_cp(packed);
+        inter_draw_glyph(&mut *fb, fonts, size, pen, baseline, cp, fg);
+        pen += inter_advance(fonts, size, cp);
+        i += inter_utf8_len(packed);
+    }
+    return pen - x;
+}
+
+// Draw a NUL-terminated arena buffer (UTF-8), stopping before the
+// pen would pass x + max_w (whole glyphs only; the caller clips
+// the framebuffer for pixel-exact edges).  When masked, every
+// character draws as one '*'.  Returns the pixel width of the
+// full buffer.
+fn inter_buf_text(
+    fb: &mut Fb,
+    fonts: &InterFonts,
+    size: i32,
+    x: i32,
+    y: i32,
+    buf: usize,
+    fg: u32,
+    masked: bool,
+    max_w: i32,
+) -> i32 {
+    let baseline = y + inter_ascent(size);
+    let mut pen = x;
+    let mut i = 0;
+    loop {
+        if peek(buf, i as usize) == 0u8 {
+            break;
+        }
+        let packed = inter_buf_decode(buf, i, -1);
+        let mut cp = inter_utf8_cp(packed);
+        if masked {
+            cp = 42; // '*', one per character
+        }
+        let adv = inter_advance(fonts, size, cp);
+        if pen - x + adv <= max_w {
+            inter_draw_glyph(&mut *fb, fonts, size, pen, baseline, cp, fg);
+        }
+        pen += adv;
+        i += inter_utf8_len(packed);
+    }
+    return pen - x;
+}
+
+// Compatibility wrapper for the old fb_text scale convention:
+// scale 1 -> body 13px, scale 2 -> title 20px SemiBold.  The y
+// argument keeps the old 8px-font top; the larger Inter glyphs
+// are shifted up so baselines stay where the layout expects.
+fn inter_text_sz(
+    fb: &mut Fb,
+    fonts: &InterFonts,
+    x: i32,
+    y: i32,
+    s: &str,
+    fg: u32,
+    scale: i32,
+) {
+    if scale >= 2 {
+        let _w = inter_text(&mut *fb, fonts, INTER_TITLE, x, y - 2, s, fg);
+    } else {
+        let _w = inter_text(&mut *fb, fonts, INTER_BODY, x, y - 3, s, fg);
+    }
+}
+
+// Uppercase field labels: small 11px.
+fn inter_label(
+    fb: &mut Fb,
+    fonts: &InterFonts,
+    x: i32,
+    y: i32,
+    s: &str,
+    fg: u32,
+) {
+    let _w = inter_text(&mut *fb, fonts, INTER_SMALL, x, y - 1, s, fg);
+}

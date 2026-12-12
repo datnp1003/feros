@@ -39,6 +39,7 @@ include = [
     "login",
     "useradd",
     "passwd",
+    "setup",
     "ferra-pkg",
     "fw",
     "cron",

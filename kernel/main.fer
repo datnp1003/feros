@@ -1526,6 +1526,19 @@ const SYS_INPUT: usize = 41; // Phase E: input(op, buf, max) claim/poll/release
 const SYS_SHM: usize = 42; // Phase E: shm(op, a, b) create/map/unmap/destroy
 const SYS_PIPE: usize = 43; // Phase E: pipe(op, a, b) named-pipe listen/connect/accept/send/recv/close
 const SYS_KILL: usize = 44; // Phase E: kill(task_id, 0) terminate a task (root or same uid)
+const SYS_STDIO_PIPE: usize = 45; // Desktop UI: stdio_pipe(op, ep) redirect stdin/stdout to a named pipe
+// Key codes delivered through the keyboard ring / SYS_INPUT beyond
+// ASCII: Esc is 27, the rest are FerOS-private codes > 127.
+const KEY_UP: usize = 128;
+const KEY_DOWN: usize = 129;
+const KEY_LEFT: usize = 130;
+const KEY_RIGHT: usize = 131;
+const KEY_SHIFT_TAB: usize = 132;
+const KEY_PAGE_UP: usize = 133;
+const KEY_PAGE_DOWN: usize = 134;
+const KEY_HOME: usize = 135;
+const KEY_END: usize = 136;
+const KEY_DELETE: usize = 137;
 const SOCK_STREAM: usize = 1; // F7: TCP socket type
 const SOCK_DGRAM: usize = 2; // F7: UDP socket type
 const AF_INET: usize = 2; // F7: IPv4 domain
@@ -1634,6 +1647,7 @@ const ST_EXEC_GID: usize = 462; // exec_as target gid
 const ST_EXEC_SCRATCH: usize = 463; // kernel scratch page for exec argv copies
 const ST_CONSOLE_PROC: usize = 464; // process that owns console input (0 = any, early boot)
 const TA_WAIT: usize = 468; // per-task wait: child task id + 1 (0 = not waiting)
+const TA_STDIO: usize = 484; // Desktop UI: stdin ep+1 | (stdout ep+1) << 16 (0 = console)
 const ST_LOG: usize = 16; // schedule log: task ids in decision order
 const ST_LOG_CAP: usize = 64;
 const ST_TASKS: usize = 80; // task slots start here
@@ -2411,20 +2425,55 @@ fn kbd_map(sc: u8, shift: bool, caps: bool) -> u8 {
     } else if sc == 14u8 {
         return 8u8; // Backspace
     } else if sc == 15u8 {
+        if shift {
+            return KEY_SHIFT_TAB as u8;
+        }
         return 9u8; // Tab
+    } else if sc == 1u8 {
+        return 27u8; // Esc
     }
     0u8
 }
 
 // Decode one scancode set 1 byte into the keyboard ring.
-// 0xE0 starts an extended sequence (arrows, etc.): the byte
-// after it is ignored. A break code (high bit set) only
-// releases shift; other releases are ignored. A make code for
-// shift or caps lock updates the modifier state; any other
-// make code maps to ASCII and is queued (0 = no mapping).
+// 0xE0 starts an extended sequence: arrows, PageUp/PageDown,
+// Home/End and Delete map to the KEY_* codes above (Desktop UI
+// keyboard navigation); other extended keys are ignored. A
+// break code (high bit set) only releases shift; other releases
+// are ignored. A make code for shift or caps lock updates the
+// modifier state; any other make code maps to ASCII and is
+// queued (0 = no mapping).
 fn kbd_decode(drv: usize, sc: u8) {
     if st_get(drv, DRV_KBD_EXT) == 1 {
         st_set(drv, DRV_KBD_EXT, 0);
+        if sc & 128u8 != 0u8 {
+            return; // extended break code
+        }
+        let mut code: usize = 0;
+        if sc == 72u8 {
+            code = KEY_UP;
+        } else if sc == 80u8 {
+            code = KEY_DOWN;
+        } else if sc == 75u8 {
+            code = KEY_LEFT;
+        } else if sc == 77u8 {
+            code = KEY_RIGHT;
+        } else if sc == 73u8 {
+            code = KEY_PAGE_UP;
+        } else if sc == 81u8 {
+            code = KEY_PAGE_DOWN;
+        } else if sc == 71u8 {
+            code = KEY_HOME;
+        } else if sc == 79u8 {
+            code = KEY_END;
+        } else if sc == 83u8 {
+            code = KEY_DELETE;
+        } else if sc == 28u8 {
+            code = 10; // keypad Enter
+        }
+        if code != 0 {
+            kbd_push(drv, code as u8);
+        }
         return;
     }
     if sc == 224u8 {
@@ -4105,6 +4154,129 @@ fn kern_pipe(sched: usize, op: usize, a: usize, b: usize) -> i64 {
         return n as i64;
     }
     ERR_EINVAL
+}
+
+
+// ---- Desktop UI: stdio over a named pipe (SYS_STDIO_PIPE) ----
+// A minimal PTY substitute for the Terminal app: a process may
+// redirect its stdin and/or stdout+stderr to a connected pipe
+// endpoint it owns. TA_STDIO packs stdin ep+1 in the low half
+// and stdout ep+1 in the high half (0 = console). Children
+// created by exec/spawn inherit the redirect, so a shell started
+// with --stdio-pipe passes the terminal to every command it
+// runs. Byte stream only: no line discipline, no window size,
+// no job control. Endpoint ownership is checked when the
+// redirect is set; inherited use by children is trusted (the
+// endpoint belongs to the parent process).
+fn kern_stdio_pipe(sched: usize, op: usize, ep: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 {
+        return ERR_NODEV;
+    }
+    let cur = st_get(sched, ST_CURRENT);
+    if op == 3 {
+        ta_set(sched, TA_STDIO, cur, 0);
+        return 0;
+    }
+    if op > 2 || ep >= 16 || pipe_ep(pe, ep, 0) != 2
+        || pipe_ep(pe, ep, 3) != cur_proc(sched)
+    {
+        return ERR_BADF;
+    }
+    let old = ta_get(sched, TA_STDIO, cur);
+    let mut v = old;
+    if op == 0 || op == 2 {
+        v = (old & 4294901760) | (ep + 1);
+    }
+    if op == 1 || op == 2 {
+        v = (v & 65535) | ((ep + 1) << 16);
+    }
+    ta_set(sched, TA_STDIO, cur, v);
+    0
+}
+
+// Read from the stdin pipe endpoint (ring logic mirrors
+// kern_pipe recv, without the owner check: inherited endpoints
+// belong to the parent). EAGAIN when empty, EPIPE at EOF so
+// read_line can tell a closed terminal from a quiet console.
+fn stdio_read(sched: usize, ep: usize, ptr: usize, len: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 || ep >= 16 || pipe_ep(pe, ep, 0) != 2 {
+        return ERR_EPIPE;
+    }
+    let ch = pipe_ep(pe, ep, 1);
+    let side = pipe_ep(pe, ep, 2);
+    let peer = 1usize - side;
+    let buf = pipe_chan(pe, ch, 1);
+    let ring = buf + peer * 2048;
+    let head_f = 2usize + peer * 3;
+    let count = pipe_chan(pe, ch, head_f + 2);
+    if count == 0 {
+        let peer_closed = if side == 0 {
+            pipe_chan(pe, ch, 13)
+        } else {
+            pipe_chan(pe, ch, 12)
+        };
+        if peer_closed == 1 {
+            return ERR_EPIPE;
+        }
+        return ERR_EAGAIN;
+    }
+    let mut n = len;
+    if n > count {
+        n = count;
+    }
+    let head = pipe_chan(pe, ch, head_f);
+    let mut i: usize = 0;
+    while i < n {
+        write_u8_at(ptr + i, read_u8_at(ring + (head + i) % 2048));
+        i += 1;
+    }
+    pipe_chan_set(pe, ch, head_f, (head + n) % 2048);
+    pipe_chan_set(pe, ch, head_f + 2, count - n);
+    n as i64
+}
+
+// Write to the stdout pipe endpoint (mirrors kern_pipe send).
+fn stdio_write(sched: usize, ep: usize, ptr: usize, len: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 || ep >= 16 || pipe_ep(pe, ep, 0) != 2 {
+        return ERR_EPIPE;
+    }
+    let ch = pipe_ep(pe, ep, 1);
+    let side = pipe_ep(pe, ep, 2);
+    let peer_closed = if side == 0 {
+        pipe_chan(pe, ch, 13)
+    } else {
+        pipe_chan(pe, ch, 12)
+    };
+    if peer_closed == 1 {
+        return ERR_EPIPE;
+    }
+    let buf = pipe_chan(pe, ch, 1);
+    let ring = buf + side * 2048;
+    let head_f = 2usize + side * 3;
+    let count = pipe_chan(pe, ch, head_f + 2);
+    let free = 2048usize - count;
+    if free == 0 {
+        return ERR_EAGAIN;
+    }
+    let mut n = len;
+    if n > free {
+        n = free;
+    }
+    let tail = pipe_chan(pe, ch, head_f + 1);
+    let mut i: usize = 0;
+    while i < n {
+        write_u8_at(ring + (tail + i) % 2048, read_u8_at(ptr + i));
+        i += 1;
+    }
+    pipe_chan_set(pe, ch, head_f + 1, (tail + n) % 2048);
+    pipe_chan_set(pe, ch, head_f + 2, count + n);
+    n as i64
 }
 
 // SYS_KILL(task): terminate another task (root or same uid).
@@ -6637,17 +6809,16 @@ fn rdrand64() -> u64 {
     v
 }
 
-// Syscall 37 getrandom(buf, len, 0): fill buf with random
-// bytes. RDRAND when the CPU exposes it; otherwise a
-// xorshift64 seeded from RTC epoch, ticks, MAC and a counter
-// (weak — documented; PD_RNG_SOURCE = 2 warns callers).
-fn kern_getrandom(drv: usize, sched: usize, ptr: usize, len: usize) -> i64 {
-    if len == 0 || len > 1024 {
-        return ERR_EINVAL;
-    }
-    if !user_ptr_ok(sched, ptr, len) {
-        return ERR_EFAULT;
-    }
+// Random bytes for kernel and user callers alike: RDRAND
+// when the CPU exposes it; otherwise a xorshift64 seeded
+// from RTC epoch, ticks, MAC and a counter (weak —
+// documented; PD_RNG_SOURCE = 2 warns callers). This is
+// the source behind SYS_GETRANDOM and behind password
+// salts (setpass_handle / legacy upgrade in auth_handle),
+// so salts get exactly the getrandom entropy quality.
+// `ptr` must already be validated (user pointer or kernel
+// buffer); len 1..1024.
+fn kernel_fill_random(drv: usize, sched: usize, ptr: usize, len: usize) {
     let pd = pd_page(drv);
     let use_rdrand = cpu_has_rdrand();
     if pd != 0 {
@@ -6700,6 +6871,18 @@ fn kern_getrandom(drv: usize, sched: usize, ptr: usize, len: usize) -> i64 {
     if pd != 0 {
         st_set(pd, PD_RNG_STATE, state as usize);
     }
+}
+
+// Syscall 37 getrandom(buf, len, 0): fill buf with random
+// bytes (kernel_fill_random after pointer validation).
+fn kern_getrandom(drv: usize, sched: usize, ptr: usize, len: usize) -> i64 {
+    if len == 0 || len > 1024 {
+        return ERR_EINVAL;
+    }
+    if !user_ptr_ok(sched, ptr, len) {
+        return ERR_EFAULT;
+    }
+    kernel_fill_random(drv, sched, ptr, len);
     len as i64
 }
 
@@ -9871,6 +10054,14 @@ fn kern_write(sched: usize, fd: usize, ptr: usize, len: usize) -> i64 {
         return ERR_EFAULT;
     }
     let cur = st_get(sched, ST_CURRENT);
+    // Desktop UI: stdout/stderr redirected to a named pipe
+    // (Terminal app) wins over the service log redirect.
+    if fd == 1 || fd == 2 {
+        let out_ep = ta_get(sched, TA_STDIO, cur) >> 16;
+        if out_ep != 0 {
+            return stdio_write(sched, out_ep - 1, ptr, len);
+        }
+    }
     // Phase C: service stdout/stderr goes to the log file init
     // opened for it (TA_LOGFD), optionally teed to the console.
     let logfd = ta_get(sched, TA_LOGFD, cur);
@@ -9979,6 +10170,12 @@ fn kern_read(sched: usize, fd: usize, ptr: usize, len: usize) -> i64 {
         let r = vfs_read_fd(vfs, fd, ptr, len);
         vfs_lock_release(vfs);
         return r;
+    }
+    // Desktop UI: stdin redirected from a named pipe (Terminal
+    // app) bypasses console ownership entirely.
+    let in_ep = ta_get(sched, TA_STDIO, st_get(sched, ST_CURRENT)) & 65535;
+    if in_ep != 0 {
+        return stdio_read(sched, in_ep - 1, ptr, len);
     }
     // Phase C: console input belongs to the session process;
     // daemons (log-redirected) get EOF and other processes get
@@ -10451,6 +10648,9 @@ fn serve_exec(sched: usize, vfs: usize, pmm: &mut Pmm, pt: &PageTables) -> bool 
                 if child == 0 {
                     result = ERR_NOEXEC;
                 } else {
+                    // Desktop UI: inherit the stdio pipe redirect
+                    // so terminal commands talk to the Terminal.
+                    ta_set(sched, TA_STDIO, child, ta_get(sched, TA_STDIO, caller));
                     result = child as i64;
                     if st_get(sched, ST_CONSOLE_PROC) == ta_get(sched, TA_PROC, caller)
                         && ta_get(sched, TA_LOGFD, caller) == 0
@@ -10532,6 +10732,9 @@ fn serve_spawn(sched: usize, pmm: &mut Pmm, pt: &PageTables) -> usize {
         ta_get(sched, TA_LOGFD, caller),
         0,
     );
+    if nid != 0 {
+        ta_set(sched, TA_STDIO, nid, ta_get(sched, TA_STDIO, caller));
+    }
     st_set(sched, ST_SPAWN_RESULT, nid);
     let csp = st_get(sched, task_word(caller, TASK_SP));
     write_u64_at(csp + 112, nid as u64);
@@ -10837,6 +11040,9 @@ fn do_syscall(saved_sp: usize, sched: usize) -> usize {
     } else if nr == SYS_PIPE {
         let r = kern_pipe(sched, a0, a1, a2);
         write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_STDIO_PIPE {
+        let r = kern_stdio_pipe(sched, a0, a1);
+        write_u64_at(saved_sp + 112, r as u64);
     } else if nr == SYS_KILL {
         let r = kern_kill(sched, a0);
         write_u64_at(saved_sp + 112, r as u64);
@@ -11091,6 +11297,7 @@ fn sched_spawn(sched: usize, pmm: &mut Pmm, pt: &PageTables, entry: usize) -> us
     ta_set(sched, TA_SVC, id, 0);
     ta_set(sched, TA_AUTH, id, 0);
     ta_set(sched, TA_WAIT, id, 0);
+    ta_set(sched, TA_STDIO, id, 0);
     if id == count {
         st_set(sched, ST_COUNT, count + 1);
     }
@@ -11223,6 +11430,7 @@ fn sched_spawn_user_ex(
     ta_set(sched, TA_SVC, id, 0);
     ta_set(sched, TA_AUTH, id, 0);
     ta_set(sched, TA_WAIT, id, 0);
+    ta_set(sched, TA_STDIO, id, 0);
     if id == count {
         st_set(sched, ST_COUNT, count + 1);
     }
@@ -13486,12 +13694,8 @@ fn serve_defer(
 }
 
 
-// Is a login required? Yes when an ordinary user (uid >= 1000)
-// exists in /etc/passwd or root has a password in /etc/shadow.
-// Otherwise (fresh disk, single-user) the embedded root shell
-// starts directly — the documented recovery path: removing
-// /etc/passwd (or all ordinary users) restores it.
-fn login_required(sched: usize, vfs: usize, pmm: &mut Pmm) -> bool {
+// Does /etc/passwd contain an ordinary user (uid >= 1000)?
+fn has_ordinary_user(sched: usize, vfs: usize, pmm: &mut Pmm) -> bool {
     let scratch = exec_scratch_page(sched, &mut *pmm);
     if scratch == 0 {
         return false;
@@ -13526,69 +13730,181 @@ fn login_required(sched: usize, vfs: usize, pmm: &mut Pmm) -> bool {
         }
         pos = eol + 1;
     }
-    // Root password set?
-    let slen = read_file_main(vfs, "/etc/shadow", buf, 1400);
-    if slen > 0 {
-        let salt = scratch + 2304;
-        let hash = scratch + 2368;
-        let iters_p = scratch + 2400;
-        let root_name = scratch + 2048;
-        let rn = "root";
-        let mut q: usize = 0;
-        while q < 4 {
-            write_u8_at(root_name + q, rn[q] as u8);
-            q += 1;
-        }
-        if shadow_lookup(buf, slen as usize, root_name, 4, iters_p, salt, hash) {
-            return true;
-        }
-    }
     false
 }
 
+// Does root have a usable password in /etc/shadow?
+fn root_has_password(sched: usize, vfs: usize, pmm: &mut Pmm) -> bool {
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return false;
+    }
+    let buf = scratch + 2560;
+    let slen = read_file_main(vfs, "/etc/shadow", buf, 1400);
+    if slen <= 0 {
+        return false;
+    }
+    let salt = scratch + 2304;
+    let hash = scratch + 2368;
+    let info = scratch + 2400;
+    let root_name = scratch + 2048;
+    let rn = "root";
+    let mut q: usize = 0;
+    while q < 4 {
+        write_u8_at(root_name + q, rn[q] as u8);
+        q += 1;
+    }
+    shadow_lookup2(buf, slen as usize, root_name, 4, info, salt, hash)
+}
+
+// Is a login required? Yes when an ordinary user (uid >= 1000)
+// exists in /etc/passwd or root has a password in /etc/shadow.
+// Otherwise (fresh disk, single-user) the embedded root shell
+// starts directly — the documented recovery path: removing
+// /etc/passwd (or all ordinary users) restores it. Since the
+// first-time-setup round this only decides the session leader
+// when setup is not needed or /bin/setup is not installed.
+fn login_required(sched: usize, vfs: usize, pmm: &mut Pmm) -> bool {
+    if has_ordinary_user(sched, vfs, &mut *pmm) {
+        return true;
+    }
+    root_has_password(sched, vfs, &mut *pmm)
+}
+
+// Is first-time setup required? Yes when /etc/setup.conf has
+// no done=1 line AND the accounts are not already configured
+// (ordinary user + root password). Release images ship with
+// root/www locked and no ordinary user, so first boot runs
+// setup; a hand-configured disk (useradd + passwd) and a
+// completed setup never re-run it. Mirrors su_setup_needed in
+// user/src/setup-core.fer (the wizards' shared core) — keep
+// the two in sync.
+fn setup_required(sched: usize, vfs: usize, pmm: &mut Pmm) -> bool {
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return false;
+    }
+    let buf = scratch + 2560;
+    let blen = read_file_main(vfs, "/etc/setup.conf", buf, 1400);
+    if blen > 0 {
+        let len = blen as usize;
+        let mut pos: usize = 0;
+        while pos < len {
+            let mut eol = pos;
+            while eol < len && read_u8_at(buf + eol) != 10u8 {
+                eol += 1;
+            }
+            if range_eq_str(buf + pos, eol - pos, "done=1") {
+                return false;
+            }
+            pos = eol + 1;
+        }
+    }
+    let ordinary = has_ordinary_user(sched, vfs, &mut *pmm);
+    if ordinary {
+        let root_pw = root_has_password(sched, vfs, &mut *pmm);
+        if root_pw {
+            return false;
+        }
+    }
+    true
+}
+
+// Spawn a /bin program as the console session leader in its
+// own address space, with one optional argument. Returns the
+// task id, or 0 when the program cannot be loaded.
+fn spawn_session_program(
+    sched: usize,
+    vfs: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+    prog: &str,
+    arg: &str,
+) -> usize {
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return 0;
+    }
+    // elf_load_ex takes argv as packed NUL-terminated strings.
+    let mut argc: usize = 1;
+    if arg.len() > 0 {
+        argc = 2;
+    }
+    let packed = scratch + 1280;
+    let mut off: usize = 0;
+    let mut k: usize = 0;
+    while k < prog.len() as usize {
+        write_u8_at(packed + off, prog[k] as u8);
+        off += 1;
+        k += 1;
+    }
+    write_u8_at(packed + off, 0u8);
+    off += 1;
+    if argc == 2 {
+        k = 0;
+        while k < arg.len() as usize {
+            write_u8_at(packed + off, arg[k] as u8);
+            off += 1;
+            k += 1;
+        }
+        write_u8_at(packed + off, 0u8);
+        off += 1;
+    }
+    while !vfs_lock_acquire_main(vfs) {
+        halt_once();
+    }
+    vfs_set_caller(vfs, 0, 0, 0);
+    let plen = vfs_path_copy(vfs, prog);
+    let id = elf_load_ex(
+        vfs,
+        sched,
+        &mut *pmm,
+        pt,
+        vfs + VFS_PATH_OFF,
+        plen,
+        0,
+        0,
+        0,
+        packed,
+        argc,
+        0,
+    );
+    vfs_lock_release(vfs);
+    id
+}
+
 // Spawn the console session leader in its own address space:
-// /bin/login when accounts exist, else the embedded root shell.
+// /bin/setup --session on first boot (no configured accounts;
+// it transitions to /bin/login when done, and on the Desktop
+// edition it waits for the GUI wizard unless Enter is pressed
+// on the console), else /bin/login when accounts exist, else
+// the embedded root shell. The shell remains the recovery
+// path when the setup/login programs are not installed
+// (minimal self-test images) or fail to load.
 fn spawn_session(
     sched: usize,
     vfs: usize,
     pmm: &mut Pmm,
     pt: &PageTables,
 ) -> usize {
-    if login_required(sched, vfs, &mut *pmm) && vfs_exists(vfs, "/bin/login") {
-        let scratch = exec_scratch_page(sched, &mut *pmm);
-        if scratch != 0 {
-            let argv = scratch + 1024;
-            let prog = "/bin/login";
-            let mut q: usize = 0;
-            while q < prog.len() as usize {
-                write_u8_at(argv + q, prog[q] as u8);
-                q += 1;
-            }
-            write_u8_at(argv + q, 0u8);
-            while !vfs_lock_acquire_main(vfs) {
-                halt_once();
-            }
-            vfs_set_caller(vfs, 0, 0, 0);
-            let plen = vfs_path_copy(vfs, "/bin/login");
-            let id = elf_load_ex(
-                vfs,
-                sched,
-                &mut *pmm,
-                pt,
-                vfs + VFS_PATH_OFF,
-                plen,
-                0,
-                0,
-                0,
-                argv,
-                1,
-                0,
-            );
-            vfs_lock_release(vfs);
-            if id != 0 {
-                serial_write("login required: starting /bin/login\r\n");
-                return id;
-            }
+    if setup_required(sched, vfs, &mut *pmm) && vfs_exists(vfs, "/bin/setup") {
+        let id = spawn_session_program(
+            sched, vfs, &mut *pmm, pt, "/bin/setup", "--session",
+        );
+        if id != 0 {
+            serial_write("setup required: starting /bin/setup\r\n");
+            return id;
+        }
+        serial_write("setup failed to start; recovery shell\r\n");
+    } else if login_required(sched, vfs, &mut *pmm)
+        && vfs_exists(vfs, "/bin/login")
+    {
+        let id = spawn_session_program(
+            sched, vfs, &mut *pmm, pt, "/bin/login", "",
+        );
+        if id != 0 {
+            serial_write("login required: starting /bin/login\r\n");
+            return id;
         }
         serial_write("login failed to start; recovery shell\r\n");
     }
@@ -13629,22 +13945,19 @@ fn spawn_session(
 
 // ---- Phase C: password hashing + deferred auth/firewall ----
 //
-// Hash choice (PHASE-C.md has the full rationale): Argon2id is
-// NOT implemented. It needs Blake2b, the memory-hard block fill
-// with data-independent/data-dependent addressing, lanes/slices
-// and test-vector verification — a large, easy-to-get-wrong
-// surface in freestanding Ferra for this phase. Instead passwords
-// use a salted, iterated SHA-256 construction ("feros1"):
-//   h0 = SHA256(salt || password)
-//   hi = SHA256(h(i-1) || salt)      for i in 1..iters
-// with a 16-byte salt and 20000 iterations. This is a slow
-// salted hash, but it is NOT memory-hard and NOT Argon2id; a GPU
-// attacker cracks it far faster than Argon2id. The shadow format
-// carries the scheme name so it can be replaced later.
-// Shadow line: name:feros1:<iters>:<salt hex>:<hash hex>
-// Locked account: name:!  (no password login possible).
+// Password hashing is Argon2id (RFC 9106, pure Ferra with
+// Blake2b; see the Argon2id section below pw_hash) since
+// the Argon2id round (2026-12-12), replacing the Phase C
+// "feros1" salted iterated SHA-256 (20,000 iterations).
+// feros1 verification is kept only so existing shadow
+// entries still authenticate once and are then upgraded
+// to Argon2id on successful login (auth_handle); no new
+// feros1 hashes are ever written.
+// Shadow lines:
+//   name:$argon2id$v=19$m=8192,t=2,p=1$<salt b64>$<tag b64>
+//   name:feros1:<iters>:<salt hex>:<hash hex>   (legacy)
+//   name:!                                      (locked)
 
-const PW_ITERS: usize = 20000;
 
 fn sha256_rotr(x: u32, n: u32) -> u32 {
     // Ferra u32 arithmetic does not wrap at 32 bits in
@@ -13863,6 +14176,1215 @@ fn hex_encode(src: usize, nbytes: usize, dst: usize) {
     }
 }
 
+// ---- Argon2id password hashing (RFC 9106) ----
+//
+// Pure-Ferra Argon2id v=19 with its Blake2b core, implemented
+// from RFC 9106 (no external code). Production parameters:
+//   m = 8192 KiB, t = 2 passes, p = 1 lane, 16-byte salt,
+//   32-byte tag.
+// Rationale, honestly: RFC 9106's second recommended
+// profile is m = 64 MiB, t = 3, p = 4 and the OWASP floor
+// is about m = 19 MiB, t = 2. FerOS is single-CPU (p > 1
+// would only serialise lanes) and is developed/tested
+// under QEMU TCG, where the naive Ferra codegen is slow:
+// m = 16 MiB, t = 3 measured 1449 guest ticks and ~56 s
+// wall-clock for one hash on the TCG gate host (2026-12-12),
+// which breaks SSH/desktop sign-in usability and gate
+// timeouts. m = 8 MiB, t = 2 is the TCG-acceptable
+// compromise (measured in the migration/users gates; see
+// PHASE-C.md): still memory-hard at 8 MiB per guess, but
+// BELOW the OWASP floor -- raise m (the PHC line stores
+// the parameters, old entries keep verifying) once FerOS
+// runs on real hardware or the codegen gets faster. The
+// memory is allocated from the PMM in 64 KiB chunks (not
+// the desktop/user heap, and not one contiguous run), so
+// it fits the desktop budget transiently, and is zeroed
+// before freeing. Stored parameters are honoured on
+// verify within bounds (m 8..32768 KiB, t 1..10, p 1..4,
+// m*t <= 131072) so a crafted shadow line cannot force
+// unbounded work; lanes are filled sequentially (correct
+// Argon2 semantics, just no parallelism). Salt comes from
+// the same source as SYS_GETRANDOM (kernel_fill_random:
+// RDRAND when present, documented xorshift fallback
+// otherwise).
+// Shadow line: name:$argon2id$v=19$m=8192,t=2,p=1$<salt
+// base64, no padding>$<tag base64, no padding>
+// Legacy feros1 lines still verify (pw_hash above) and are
+// upgraded to Argon2id on successful login (auth_handle).
+
+const PW_ARGON_M: usize = 8192;
+const PW_ARGON_T: usize = 2;
+const PW_ARGON_P: usize = 1;
+const PW_SALT_LEN: usize = 16;
+const PW_TAG_LEN: usize = 32;
+// Shadow-entry kinds written by shadow_lookup2.
+const SH_NONE: usize = 0;
+const SH_FEROS1: usize = 1;
+const SH_ARGON2ID: usize = 2;
+
+fn zero_mem(ptr: usize, len: usize) {
+    let mut i: usize = 0;
+    while i + 8 <= len {
+        write_u64_at(ptr + i, 0u64);
+        i += 8;
+    }
+    while i < len {
+        write_u8_at(ptr + i, 0u8);
+        i += 1;
+    }
+}
+
+// Constant-time equality (lengths are public: tag length).
+fn ct_eq(a: usize, b: usize, len: usize) -> bool {
+    let mut diff: usize = 0;
+    let mut i: usize = 0;
+    while i < len {
+        diff = diff
+            | (read_u8_at(a + i) as usize ^ read_u8_at(b + i) as usize);
+        i += 1;
+    }
+    diff == 0
+}
+
+fn copy_mem(dst: usize, src: usize, len: usize) {
+    let mut i: usize = 0;
+    while i < len {
+        write_u8_at(dst + i, read_u8_at(src + i));
+        i += 1;
+    }
+}
+
+fn store_le32(ptr: usize, v: usize) {
+    write_u8_at(ptr, v as u8);
+    write_u8_at(ptr + 1, (v >> 8) as u8);
+    write_u8_at(ptr + 2, (v >> 16) as u8);
+    write_u8_at(ptr + 3, (v >> 24) as u8);
+}
+
+// ---- Blake2b (RFC 7693), unkeyed, output 1..64 bytes ----
+
+fn b2b_rotr(x: u64, n: u64) -> u64 {
+    (x >> n) | (x << (64u64 - n))
+}
+
+fn b2b_load64(ptr: usize) -> u64 {
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        v = v | ((read_u8_at(ptr + i) as u64) << ((i * 8) as u64));
+        i += 1;
+    }
+    v
+}
+
+fn b2b_store64(ptr: usize, v: u64) {
+    let mut i: usize = 0;
+    while i < 8 {
+        write_u8_at(ptr + i, (v >> ((i * 8) as u64)) as u8);
+        i += 1;
+    }
+}
+
+// One Blake2b G step on the 16-word state at `v` (word
+// indices a/b/c/d, message words x/y).
+fn b2b_g(v: usize, a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+    let mut va = read_u64_at(v + a * 8) + read_u64_at(v + b * 8) + x;
+    let mut vd = b2b_rotr(read_u64_at(v + d * 8) ^ va, 32u64);
+    let mut vc = read_u64_at(v + c * 8) + vd;
+    let mut vb = b2b_rotr(read_u64_at(v + b * 8) ^ vc, 24u64);
+    va = va + vb + y;
+    vd = b2b_rotr(vd ^ va, 16u64);
+    vc = vc + vd;
+    vb = b2b_rotr(vb ^ vc, 63u64);
+    write_u64_at(v + a * 8, va);
+    write_u64_at(v + b * 8, vb);
+    write_u64_at(v + c * 8, vc);
+    write_u64_at(v + d * 8, vd);
+}
+
+// Blake2b compression: h = 8 words at `h`, block = 128
+// bytes at `block`, t = bytes compressed so far including
+// this block, last = final block flag. `v` is 16 words of
+// scratch.
+fn b2b_compress(h: usize, block: usize, t: u64, last: bool, v: usize) {
+    let iv: [u64; 8] = [
+        7640891576956012808u64, 13503953896175478587u64,
+        4354685564936845355u64, 11912009170470909681u64,
+        5840696475078001361u64, 11170449401992604703u64,
+        2270897969802886507u64, 6620516959819538809u64,
+    ];
+    let sigma: [usize; 160] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+        11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+        7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+        9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+        2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+        12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+        13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+        6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+        10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+    ];
+    let mut i: usize = 0;
+    while i < 8 {
+        write_u64_at(v + i * 8, read_u64_at(h + i * 8));
+        write_u64_at(v + (i + 8) * 8, iv[i]);
+        i += 1;
+    }
+    write_u64_at(v + 96, read_u64_at(v + 96) ^ t);
+    if last {
+        write_u64_at(
+            v + 112,
+            read_u64_at(v + 112) ^ 18446744073709551615u64,
+        );
+    }
+    let mut round: usize = 0;
+    while round < 12 {
+        let s = (round % 10) * 16;
+        b2b_g(v, 0, 4, 8, 12,
+            b2b_load64(block + sigma[s] * 8),
+            b2b_load64(block + sigma[s + 1] * 8));
+        b2b_g(v, 1, 5, 9, 13,
+            b2b_load64(block + sigma[s + 2] * 8),
+            b2b_load64(block + sigma[s + 3] * 8));
+        b2b_g(v, 2, 6, 10, 14,
+            b2b_load64(block + sigma[s + 4] * 8),
+            b2b_load64(block + sigma[s + 5] * 8));
+        b2b_g(v, 3, 7, 11, 15,
+            b2b_load64(block + sigma[s + 6] * 8),
+            b2b_load64(block + sigma[s + 7] * 8));
+        b2b_g(v, 0, 5, 10, 15,
+            b2b_load64(block + sigma[s + 8] * 8),
+            b2b_load64(block + sigma[s + 9] * 8));
+        b2b_g(v, 1, 6, 11, 12,
+            b2b_load64(block + sigma[s + 10] * 8),
+            b2b_load64(block + sigma[s + 11] * 8));
+        b2b_g(v, 2, 7, 8, 13,
+            b2b_load64(block + sigma[s + 12] * 8),
+            b2b_load64(block + sigma[s + 13] * 8));
+        b2b_g(v, 3, 4, 9, 14,
+            b2b_load64(block + sigma[s + 14] * 8),
+            b2b_load64(block + sigma[s + 15] * 8));
+        round += 1;
+    }
+    i = 0;
+    while i < 8 {
+        write_u64_at(
+            h + i * 8,
+            read_u64_at(h + i * 8) ^ read_u64_at(v + i * 8)
+                ^ read_u64_at(v + (i + 8) * 8),
+        );
+        i += 1;
+    }
+}
+
+// Blake2b of buf[0..len] -> out[0..outlen]. `work` is 320
+// bytes of scratch (h 64 + v 128 + padded block 128).
+// Inputs here are at most ~1032 bytes (H' / H0), but the
+// block loop is general.
+fn blake2b(buf: usize, len: usize, out: usize, outlen: usize, work: usize) {
+    let iv: [u64; 8] = [
+        7640891576956012808u64, 13503953896175478587u64,
+        4354685564936845355u64, 11912009170470909681u64,
+        5840696475078001361u64, 11170449401992604703u64,
+        2270897969802886507u64, 6620516959819538809u64,
+    ];
+    let h = work;
+    let v = work + 64;
+    let blk = work + 192;
+    let mut i: usize = 0;
+    while i < 8 {
+        write_u64_at(h + i * 8, iv[i]);
+        i += 1;
+    }
+    // Parameter block: digest length, key length 0, fanout 1,
+    // depth 1.
+    write_u64_at(h, read_u64_at(h) ^ (16842752u64 + outlen as u64));
+    let mut done: usize = 0;
+    loop {
+        let remaining = len - done;
+        if remaining > 128 {
+            b2b_compress(h, buf + done, (done + 128) as u64, false, v);
+            done += 128;
+        } else {
+            zero_mem(blk, 128);
+            copy_mem(blk, buf + done, remaining);
+            b2b_compress(h, blk, len as u64, true, v);
+            break;
+        }
+    }
+    i = 0;
+    while i < outlen {
+        write_u8_at(
+            out + i,
+            (read_u64_at(h + (i / 8) * 8) >> ((i % 8) * 8) as u64) as u8,
+        );
+        i += 1;
+    }
+    zero_mem(work, 320);
+}
+
+// Argon2 variable-length hash H' (RFC 9106 section 3.2.2):
+// H'(A, T). `work` is 2048 bytes: input staging at +0
+// (4 + inlen, inlen <= 1024 here), Blake2b scratch at
+// +1200, chain value at +1600. Input must not overlap work.
+fn argon_hprime(
+    inp: usize,
+    inlen: usize,
+    out: usize,
+    outlen: usize,
+    work: usize,
+) {
+    let stage = work;
+    let bwork = work + 1200;
+    let chain = work + 1600;
+    store_le32(stage, outlen);
+    copy_mem(stage + 4, inp, inlen);
+    if outlen <= 64 {
+        blake2b(stage, inlen + 4, out, outlen, bwork);
+    } else {
+        blake2b(stage, inlen + 4, chain, 64, bwork);
+        copy_mem(out, chain, 32);
+        let r = (outlen + 31) / 32 - 2;
+        let mut produced: usize = 32;
+        let mut i: usize = 1;
+        while i < r {
+            // Next chain value hashes the previous 64 bytes;
+            // stage the input at +1700 so in/out do not clash.
+            copy_mem(work + 1700, chain, 64);
+            blake2b(work + 1700, 64, chain, 64, bwork);
+            copy_mem(out + produced, chain, 32);
+            produced += 32;
+            i += 1;
+        }
+        copy_mem(work + 1700, chain, 64);
+        blake2b(work + 1700, 64, out + produced, outlen - produced, bwork);
+    }
+    zero_mem(work, 2048);
+}
+
+// One BlaMka round on 16 words at `s`, fully inlined on
+// locals: under QEMU TCG a memory-based G step per quarter
+// round dominated the whole hash cost (measured in the
+// migration gate), so this keeps the state in registers /
+// stack slots and inlines fBlaMka and the rotations.
+fn blamka_round(s: usize) {
+    let mut v0 = read_u64_at(s + 0);
+    let mut v1 = read_u64_at(s + 8);
+    let mut v2 = read_u64_at(s + 16);
+    let mut v3 = read_u64_at(s + 24);
+    let mut v4 = read_u64_at(s + 32);
+    let mut v5 = read_u64_at(s + 40);
+    let mut v6 = read_u64_at(s + 48);
+    let mut v7 = read_u64_at(s + 56);
+    let mut v8 = read_u64_at(s + 64);
+    let mut v9 = read_u64_at(s + 72);
+    let mut v10 = read_u64_at(s + 80);
+    let mut v11 = read_u64_at(s + 88);
+    let mut v12 = read_u64_at(s + 96);
+    let mut v13 = read_u64_at(s + 104);
+    let mut v14 = read_u64_at(s + 112);
+    let mut v15 = read_u64_at(s + 120);
+    v0 = v0 + v4 + 2u64 * (v0 & 4294967295u64) * (v4 & 4294967295u64);
+    v12 = v12 ^ v0; v12 = (v12 >> 32u64) | (v12 << 32u64);
+    v8 = v8 + v12 + 2u64 * (v8 & 4294967295u64) * (v12 & 4294967295u64);
+    v4 = v4 ^ v8; v4 = (v4 >> 24u64) | (v4 << 40u64);
+    v0 = v0 + v4 + 2u64 * (v0 & 4294967295u64) * (v4 & 4294967295u64);
+    v12 = v12 ^ v0; v12 = (v12 >> 16u64) | (v12 << 48u64);
+    v8 = v8 + v12 + 2u64 * (v8 & 4294967295u64) * (v12 & 4294967295u64);
+    v4 = v4 ^ v8; v4 = (v4 >> 63u64) | (v4 << 1u64);
+    v1 = v1 + v5 + 2u64 * (v1 & 4294967295u64) * (v5 & 4294967295u64);
+    v13 = v13 ^ v1; v13 = (v13 >> 32u64) | (v13 << 32u64);
+    v9 = v9 + v13 + 2u64 * (v9 & 4294967295u64) * (v13 & 4294967295u64);
+    v5 = v5 ^ v9; v5 = (v5 >> 24u64) | (v5 << 40u64);
+    v1 = v1 + v5 + 2u64 * (v1 & 4294967295u64) * (v5 & 4294967295u64);
+    v13 = v13 ^ v1; v13 = (v13 >> 16u64) | (v13 << 48u64);
+    v9 = v9 + v13 + 2u64 * (v9 & 4294967295u64) * (v13 & 4294967295u64);
+    v5 = v5 ^ v9; v5 = (v5 >> 63u64) | (v5 << 1u64);
+    v2 = v2 + v6 + 2u64 * (v2 & 4294967295u64) * (v6 & 4294967295u64);
+    v14 = v14 ^ v2; v14 = (v14 >> 32u64) | (v14 << 32u64);
+    v10 = v10 + v14 + 2u64 * (v10 & 4294967295u64) * (v14 & 4294967295u64);
+    v6 = v6 ^ v10; v6 = (v6 >> 24u64) | (v6 << 40u64);
+    v2 = v2 + v6 + 2u64 * (v2 & 4294967295u64) * (v6 & 4294967295u64);
+    v14 = v14 ^ v2; v14 = (v14 >> 16u64) | (v14 << 48u64);
+    v10 = v10 + v14 + 2u64 * (v10 & 4294967295u64) * (v14 & 4294967295u64);
+    v6 = v6 ^ v10; v6 = (v6 >> 63u64) | (v6 << 1u64);
+    v3 = v3 + v7 + 2u64 * (v3 & 4294967295u64) * (v7 & 4294967295u64);
+    v15 = v15 ^ v3; v15 = (v15 >> 32u64) | (v15 << 32u64);
+    v11 = v11 + v15 + 2u64 * (v11 & 4294967295u64) * (v15 & 4294967295u64);
+    v7 = v7 ^ v11; v7 = (v7 >> 24u64) | (v7 << 40u64);
+    v3 = v3 + v7 + 2u64 * (v3 & 4294967295u64) * (v7 & 4294967295u64);
+    v15 = v15 ^ v3; v15 = (v15 >> 16u64) | (v15 << 48u64);
+    v11 = v11 + v15 + 2u64 * (v11 & 4294967295u64) * (v15 & 4294967295u64);
+    v7 = v7 ^ v11; v7 = (v7 >> 63u64) | (v7 << 1u64);
+    v0 = v0 + v5 + 2u64 * (v0 & 4294967295u64) * (v5 & 4294967295u64);
+    v15 = v15 ^ v0; v15 = (v15 >> 32u64) | (v15 << 32u64);
+    v10 = v10 + v15 + 2u64 * (v10 & 4294967295u64) * (v15 & 4294967295u64);
+    v5 = v5 ^ v10; v5 = (v5 >> 24u64) | (v5 << 40u64);
+    v0 = v0 + v5 + 2u64 * (v0 & 4294967295u64) * (v5 & 4294967295u64);
+    v15 = v15 ^ v0; v15 = (v15 >> 16u64) | (v15 << 48u64);
+    v10 = v10 + v15 + 2u64 * (v10 & 4294967295u64) * (v15 & 4294967295u64);
+    v5 = v5 ^ v10; v5 = (v5 >> 63u64) | (v5 << 1u64);
+    v1 = v1 + v6 + 2u64 * (v1 & 4294967295u64) * (v6 & 4294967295u64);
+    v12 = v12 ^ v1; v12 = (v12 >> 32u64) | (v12 << 32u64);
+    v11 = v11 + v12 + 2u64 * (v11 & 4294967295u64) * (v12 & 4294967295u64);
+    v6 = v6 ^ v11; v6 = (v6 >> 24u64) | (v6 << 40u64);
+    v1 = v1 + v6 + 2u64 * (v1 & 4294967295u64) * (v6 & 4294967295u64);
+    v12 = v12 ^ v1; v12 = (v12 >> 16u64) | (v12 << 48u64);
+    v11 = v11 + v12 + 2u64 * (v11 & 4294967295u64) * (v12 & 4294967295u64);
+    v6 = v6 ^ v11; v6 = (v6 >> 63u64) | (v6 << 1u64);
+    v2 = v2 + v7 + 2u64 * (v2 & 4294967295u64) * (v7 & 4294967295u64);
+    v13 = v13 ^ v2; v13 = (v13 >> 32u64) | (v13 << 32u64);
+    v8 = v8 + v13 + 2u64 * (v8 & 4294967295u64) * (v13 & 4294967295u64);
+    v7 = v7 ^ v8; v7 = (v7 >> 24u64) | (v7 << 40u64);
+    v2 = v2 + v7 + 2u64 * (v2 & 4294967295u64) * (v7 & 4294967295u64);
+    v13 = v13 ^ v2; v13 = (v13 >> 16u64) | (v13 << 48u64);
+    v8 = v8 + v13 + 2u64 * (v8 & 4294967295u64) * (v13 & 4294967295u64);
+    v7 = v7 ^ v8; v7 = (v7 >> 63u64) | (v7 << 1u64);
+    v3 = v3 + v4 + 2u64 * (v3 & 4294967295u64) * (v4 & 4294967295u64);
+    v14 = v14 ^ v3; v14 = (v14 >> 32u64) | (v14 << 32u64);
+    v9 = v9 + v14 + 2u64 * (v9 & 4294967295u64) * (v14 & 4294967295u64);
+    v4 = v4 ^ v9; v4 = (v4 >> 24u64) | (v4 << 40u64);
+    v3 = v3 + v4 + 2u64 * (v3 & 4294967295u64) * (v4 & 4294967295u64);
+    v14 = v14 ^ v3; v14 = (v14 >> 16u64) | (v14 << 48u64);
+    v9 = v9 + v14 + 2u64 * (v9 & 4294967295u64) * (v14 & 4294967295u64);
+    v4 = v4 ^ v9; v4 = (v4 >> 63u64) | (v4 << 1u64);
+    write_u64_at(s + 0, v0);
+    write_u64_at(s + 8, v1);
+    write_u64_at(s + 16, v2);
+    write_u64_at(s + 24, v3);
+    write_u64_at(s + 32, v4);
+    write_u64_at(s + 40, v5);
+    write_u64_at(s + 48, v6);
+    write_u64_at(s + 56, v7);
+    write_u64_at(s + 64, v8);
+    write_u64_at(s + 72, v9);
+    write_u64_at(s + 80, v10);
+    write_u64_at(s + 88, v11);
+    write_u64_at(s + 96, v12);
+    write_u64_at(s + 104, v13);
+    write_u64_at(s + 112, v14);
+    write_u64_at(s + 120, v15);
+}
+
+// Compression G: cur = P(prev xor ref) xor (prev xor ref),
+// plus xor with the old cur block on passes after the first
+// (with_old). Blocks are 1024 bytes; work holds R at +0,
+// Z at +1024 and a 16-word column staging at +2048.
+fn argon_fill(
+    prev: usize,
+    refr: usize,
+    cur: usize,
+    with_old: bool,
+    work: usize,
+) {
+    let r = work;
+    let z = work + 1024;
+    let mut rp = r;
+    let mut zp = z;
+    let mut pp = prev;
+    let mut fp = refr;
+    while rp < r + 1024 {
+        let w = read_u64_at(pp) ^ read_u64_at(fp);
+        write_u64_at(rp, w);
+        write_u64_at(zp, w);
+        rp += 8;
+        zp += 8;
+        pp += 8;
+        fp += 8;
+    }
+    // P: Blake2 round on each row of 16 words, then on each
+    // column (word pairs 2c, 2c+1 across the 8 rows).
+    let mut row: usize = 0;
+    while row < 8 {
+        blamka_round(z + row * 128);
+        row += 1;
+    }
+    let col = work + 2048;
+    let mut c: usize = 0;
+    while c < 8 {
+        let mut src = z + c * 16;
+        let mut dst = col;
+        while dst < col + 128 {
+            write_u64_at(dst, read_u64_at(src));
+            write_u64_at(dst + 8, read_u64_at(src + 8));
+            src += 128;
+            dst += 16;
+        }
+        blamka_round(col);
+        src = col;
+        dst = z + c * 16;
+        while src < col + 128 {
+            write_u64_at(dst, read_u64_at(src));
+            write_u64_at(dst + 8, read_u64_at(src + 8));
+            src += 16;
+            dst += 128;
+        }
+        c += 1;
+    }
+    rp = r;
+    zp = z;
+    let mut cp = cur;
+    while rp < r + 1024 {
+        let mut w = read_u64_at(zp) ^ read_u64_at(rp);
+        if with_old {
+            w = w ^ read_u64_at(cp);
+        }
+        write_u64_at(cp, w);
+        rp += 8;
+        zp += 8;
+        cp += 8;
+    }
+}
+
+// Block `idx` of the chunked memory: table holds one
+// pointer per 64-block (64 KiB) chunk.
+fn argon_block(table: usize, idx: usize) -> usize {
+    read_u64_at(table + (idx >> 6) * 8) as usize + (idx & 63) * 1024
+}
+
+
+// Address block for data-independent addressing:
+// addr = G(zero, G(zero, input)), input staged by caller at
+// work2+1024. work2: zero block +0, input +1024, tmp +2048.
+fn argon_addr_block(work: usize, work2: usize) {
+    zero_mem(work2, 1024);
+    argon_fill(work2, work2 + 1024, work2 + 2048, false, work + 1024);
+    argon_fill(work2, work2 + 2048, work, false, work + 1024);
+}
+
+// Argon2id v=19 (RFC 9106). Secret/AD are supported for
+// the RFC test vector; production passes empty. Memory is
+// allocated from the PMM and zeroed before freeing.
+// Returns false on bad parameters or allocation failure
+// (never falls back to a weaker hash).
+fn argon2id(
+    pmm: &mut Pmm,
+    pass: usize,
+    plen: usize,
+    salt: usize,
+    slen: usize,
+    secret: usize,
+    seclen: usize,
+    ad: usize,
+    adlen: usize,
+    t: usize,
+    m: usize,
+    p: usize,
+    out: usize,
+    outlen: usize,
+) -> bool {
+    if t == 0 || t > 10 || p == 0 || p > 4 || m < p * 8 || m > 32768
+        || m * t > 131072 || outlen < 4 || outlen > 64
+        || plen > 1024 || slen < 4 || slen > 64
+        || seclen > 64 || adlen > 64
+    {
+        return false;
+    }
+    let seg = m / (p * 4);
+    let lane_len = seg * 4;
+    let total = lane_len * p;
+    let nchunks = (total + 63) / 64;
+    // Three scratch pages: chunk table, work, work2.
+    // work:  +0 address/final block, +1024 fill R/Z/column
+    //        and H' work, +3200 H0, +3328 H' input,
+    //        +3400 Blake2b scratch.
+    // work2: +0 zero block, +1024 address input, +2048 tmp.
+    let table = pmm.alloc_pages(3);
+    if table == 0 {
+        return false;
+    }
+    zero_page(table);
+    zero_page(table + 4096);
+    zero_page(table + 8192);
+    let work = table + 4096;
+    let work2 = table + 8192;
+    let mut ok = true;
+    let mut ci: usize = 0;
+    while ci < nchunks {
+        let chunk = pmm.alloc_pages(16);
+        if chunk == 0 {
+            ok = false;
+            break;
+        }
+        write_u64_at(table + ci * 8, chunk as u64);
+        ci += 1;
+    }
+    if ok {
+        // H0 = Blake2b-512 of the parameter/input encoding.
+        let stage = work + 1024;
+        let mut off: usize = 0;
+        store_le32(stage + off, p);
+        off += 4;
+        store_le32(stage + off, outlen);
+        off += 4;
+        store_le32(stage + off, m);
+        off += 4;
+        store_le32(stage + off, t);
+        off += 4;
+        store_le32(stage + off, 19);
+        off += 4;
+        store_le32(stage + off, 2);
+        off += 4;
+        store_le32(stage + off, plen);
+        off += 4;
+        copy_mem(stage + off, pass, plen);
+        off += plen;
+        store_le32(stage + off, slen);
+        off += 4;
+        copy_mem(stage + off, salt, slen);
+        off += slen;
+        store_le32(stage + off, seclen);
+        off += 4;
+        copy_mem(stage + off, secret, seclen);
+        off += seclen;
+        store_le32(stage + off, adlen);
+        off += 4;
+        copy_mem(stage + off, ad, adlen);
+        off += adlen;
+        let h0 = work + 3200;
+        blake2b(stage, off, h0, 64, work + 3400);
+        zero_mem(stage, off);
+        // First two blocks of each lane: H'(H0 || LE32(i) ||
+        // LE32(lane), 1024).
+        let mut lane: usize = 0;
+        while lane < p {
+            let mut i: usize = 0;
+            while i < 2 {
+                let inp = work + 3328;
+                copy_mem(inp, h0, 64);
+                store_le32(inp + 64, i);
+                store_le32(inp + 68, lane);
+                argon_hprime(
+                    inp,
+                    72,
+                    argon_block(table, lane * lane_len + i),
+                    1024,
+                    work + 1024,
+                );
+                i += 1;
+            }
+            lane += 1;
+        }
+        zero_mem(h0, 64);
+        // Fill: passes x slices x lanes (lanes sequential;
+        // slice synchronisation is preserved by the order).
+        let addr = work;
+        let fill_work = work + 1024;
+        let mut pass_i: usize = 0;
+        while pass_i < t {
+            let mut slice: usize = 0;
+            while slice < 4 {
+                lane = 0;
+                while lane < p {
+                    // Argon2id: data-independent addressing
+                    // for the first half of the first pass.
+                    let data_indep = pass_i == 0 && slice < 2;
+                    let mut start_i: usize = 0;
+                    if pass_i == 0 && slice == 0 {
+                        start_i = 2;
+                    }
+                    let mut i = start_i;
+                    while i < seg {
+                        let cur_i = slice * seg + i;
+                        let prev_i = if cur_i % lane_len == 0 {
+                            lane_len - 1
+                        } else {
+                            cur_i - 1
+                        };
+                        let mut pseudo: u64 = 0;
+                        if data_indep {
+                            if i % 128 == 0 {
+                                // Address block input words:
+                                // pass, lane, slice, total
+                                // blocks, t, type=2, counter.
+                                let inp = work2 + 1024;
+                                zero_mem(inp, 1024);
+                                write_u64_at(inp, pass_i as u64);
+                                write_u64_at(inp + 8, lane as u64);
+                                write_u64_at(inp + 16, slice as u64);
+                                write_u64_at(inp + 24, total as u64);
+                                write_u64_at(inp + 32, t as u64);
+                                write_u64_at(inp + 40, 2u64);
+                                write_u64_at(inp + 48, (i / 128 + 1) as u64);
+                                argon_addr_block(work, work2);
+                            }
+                            pseudo = read_u64_at(addr + (i % 128) * 8);
+                        } else {
+                            pseudo = read_u64_at(
+                                argon_block(table, lane * lane_len + prev_i),
+                            );
+                        }
+                        let mut ref_lane = ((pseudo >> 32u64) as usize) % p;
+                        if pass_i == 0 && slice == 0 {
+                            ref_lane = lane;
+                        }
+                        let same_lane = ref_lane == lane;
+                        let mut ref_area: usize = 0;
+                        if pass_i == 0 {
+                            if slice == 0 {
+                                ref_area = i - 1;
+                            } else if same_lane {
+                                ref_area = slice * seg + i - 1;
+                            } else {
+                                ref_area = slice * seg
+                                    + if i == 0 { 0 } else { 1 } - 1;
+                            }
+                        } else if same_lane {
+                            ref_area = lane_len - seg + i - 1;
+                        } else {
+                            ref_area = lane_len - seg
+                                + if i == 0 { 0 } else { 1 } - 1;
+                        }
+                        let x = (pseudo & 4294967295u64) as usize;
+                        let rel = (x * x) >> 32;
+                        let rel2 = ref_area - 1 - ((ref_area * rel) >> 32);
+                        let mut start_pos: usize = 0;
+                        if pass_i != 0 && slice != 3 {
+                            start_pos = (slice + 1) * seg;
+                        }
+                        let abs_pos = if lane_len & (lane_len - 1) == 0 {
+                            (start_pos + rel2) & (lane_len - 1)
+                        } else {
+                            (start_pos + rel2) % lane_len
+                        };
+                        argon_fill(
+                            argon_block(table, lane * lane_len + prev_i),
+                            argon_block(table, ref_lane * lane_len + abs_pos),
+                            argon_block(table, lane * lane_len + cur_i),
+                            pass_i != 0,
+                            fill_work,
+                        );
+                        i += 1;
+                    }
+                    lane += 1;
+                }
+                slice += 1;
+            }
+            pass_i += 1;
+        }
+        // Final block: xor of the last block of each lane,
+        // staged at `addr`, then H' to the tag length.
+        copy_mem(addr, argon_block(table, lane_len - 1), 1024);
+        lane = 1;
+        while lane < p {
+            let src = argon_block(table, lane * lane_len + lane_len - 1);
+            let mut i: usize = 0;
+            while i < 128 {
+                write_u64_at(
+                    addr + i * 8,
+                    read_u64_at(addr + i * 8) ^ read_u64_at(src + i * 8),
+                );
+                i += 1;
+            }
+            lane += 1;
+        }
+        argon_hprime(addr, 1024, out, outlen, work + 1024);
+    }
+    // Zero and free everything, success or failure.
+    ci = 0;
+    while ci < nchunks {
+        let chunk = read_u64_at(table + ci * 8) as usize;
+        if chunk != 0 {
+            zero_mem(chunk, 65536);
+            let _f = pmm.free_pages(chunk, 16);
+        }
+        ci += 1;
+    }
+    zero_page(table);
+    zero_page(work);
+    zero_page(work2);
+    let _f2 = pmm.free_pages(table, 3);
+    ok
+}
+
+// ---- PHC string encoding ($argon2id$v=19$m=...,t=...,p=...)
+// Standard base64 alphabet, no padding (PHC format).
+
+fn b64_encode(src: usize, len: usize, dst: usize) -> usize {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut i: usize = 0;
+    let mut o: usize = 0;
+    while i + 3 <= len {
+        let a = read_u8_at(src + i) as usize;
+        let b = read_u8_at(src + i + 1) as usize;
+        let c = read_u8_at(src + i + 2) as usize;
+        write_u8_at(dst + o, alpha[a >> 2] as u8);
+        write_u8_at(dst + o + 1, alpha[((a & 3) << 4) | (b >> 4)] as u8);
+        write_u8_at(dst + o + 2, alpha[((b & 15) << 2) | (c >> 6)] as u8);
+        write_u8_at(dst + o + 3, alpha[c & 63] as u8);
+        i += 3;
+        o += 4;
+    }
+    if len - i == 1 {
+        let a = read_u8_at(src + i) as usize;
+        write_u8_at(dst + o, alpha[a >> 2] as u8);
+        write_u8_at(dst + o + 1, alpha[(a & 3) << 4] as u8);
+        o += 2;
+    } else if len - i == 2 {
+        let a = read_u8_at(src + i) as usize;
+        let b = read_u8_at(src + i + 1) as usize;
+        write_u8_at(dst + o, alpha[a >> 2] as u8);
+        write_u8_at(dst + o + 1, alpha[((a & 3) << 4) | (b >> 4)] as u8);
+        write_u8_at(dst + o + 2, alpha[(b & 15) << 2] as u8);
+        o += 3;
+    }
+    o
+}
+
+fn b64_val(b: u8) -> usize {
+    if b >= 65u8 && b <= 90u8 {
+        return (b - 65u8) as usize;
+    }
+    if b >= 97u8 && b <= 122u8 {
+        return (b - 97u8) as usize + 26;
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8) as usize + 52;
+    }
+    if b == 43u8 {
+        return 62;
+    }
+    if b == 47u8 {
+        return 63;
+    }
+    999
+}
+
+// Decode unpadded base64 src[0..len] into dst (at most max
+// bytes). Returns the byte count, or 0 on any invalid
+// character, impossible length, overflow, or non-zero
+// trailing pad bits (canonical PHC only).
+fn b64_decode(src: usize, len: usize, dst: usize, max: usize) -> usize {
+    if len == 0 || len % 4 == 1 {
+        return 0;
+    }
+    let mut i: usize = 0;
+    let mut o: usize = 0;
+    while i + 4 <= len {
+        let a = b64_val(read_u8_at(src + i));
+        let b = b64_val(read_u8_at(src + i + 1));
+        let c = b64_val(read_u8_at(src + i + 2));
+        let d = b64_val(read_u8_at(src + i + 3));
+        if a > 63 || b > 63 || c > 63 || d > 63 || o + 3 > max {
+            return 0;
+        }
+        write_u8_at(dst + o, ((a << 2) | (b >> 4)) as u8);
+        write_u8_at(dst + o + 1, (((b & 15) << 4) | (c >> 2)) as u8);
+        write_u8_at(dst + o + 2, (((c & 3) << 6) | d) as u8);
+        i += 4;
+        o += 3;
+    }
+    if len - i == 2 {
+        let a = b64_val(read_u8_at(src + i));
+        let b = b64_val(read_u8_at(src + i + 1));
+        if a > 63 || b > 63 || b & 15 != 0 || o + 1 > max {
+            return 0;
+        }
+        write_u8_at(dst + o, ((a << 2) | (b >> 4)) as u8);
+        o += 1;
+    } else if len - i == 3 {
+        let a = b64_val(read_u8_at(src + i));
+        let b = b64_val(read_u8_at(src + i + 1));
+        let c = b64_val(read_u8_at(src + i + 2));
+        if a > 63 || b > 63 || c > 63 || c & 3 != 0 || o + 2 > max {
+            return 0;
+        }
+        write_u8_at(dst + o, ((a << 2) | (b >> 4)) as u8);
+        write_u8_at(dst + o + 1, (((b & 15) << 4) | (c >> 2)) as u8);
+        o += 2;
+    }
+    o
+}
+
+// Append a decimal number at dst+off; returns new offset.
+fn append_dec(dst: usize, off: usize, v: usize) -> usize {
+    if v == 0 {
+        write_u8_at(dst + off, 48u8);
+        return off + 1;
+    }
+    let mut digits: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let mut n: usize = 0;
+    let mut x = v;
+    while x > 0 {
+        digits[n] = (48usize + x % 10) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    let mut o = off;
+    while n > 0 {
+        n -= 1;
+        write_u8_at(dst + o, digits[n]);
+        o += 1;
+    }
+    o
+}
+
+fn append_str(dst: usize, off: usize, s: &str) -> usize {
+    let mut o = off;
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        write_u8_at(dst + o, s[i] as u8);
+        o += 1;
+        i += 1;
+    }
+    o
+}
+
+// Match literal `s` at buf[pos..end]; returns the position
+// after it, or 0 on mismatch (pos is always > 0 here).
+fn expect_str(buf: usize, pos: usize, end: usize, s: &str) -> usize {
+    if pos + s.len() as usize > end {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        if read_u8_at(buf + pos + i) != s[i] as u8 {
+            return 0;
+        }
+        i += 1;
+    }
+    pos + s.len() as usize
+}
+
+// Parse a decimal number at buf[pos..end] into val_out
+// (one word); returns the position after it, or 0 when
+// there is no digit or the value is absurd (> 999999999).
+fn parse_dec(buf: usize, pos: usize, end: usize, val_out: usize) -> usize {
+    let mut v: usize = 0;
+    let mut i = pos;
+    while i < end {
+        let b = read_u8_at(buf + i);
+        if b < 48u8 || b > 57u8 {
+            break;
+        }
+        v = v * 10 + (b - 48u8) as usize;
+        if v > 999999999 {
+            return 0;
+        }
+        i += 1;
+    }
+    if i == pos {
+        return 0;
+    }
+    write_u64_at(val_out, v as u64);
+    i
+}
+
+// Find `name`'s shadow entry in buf[0..len]. On success
+// fills info (words: kind, m-or-iters, t, p, salt length),
+// salt_out (32 bytes) and hash_out (32 bytes) and returns
+// true. Locked ("!"), absent and malformed entries return
+// false. Both the current Argon2id PHC format and the
+// legacy feros1 format parse; anything else does not.
+fn shadow_lookup2(
+    buf: usize,
+    len: usize,
+    name: usize,
+    nlen: usize,
+    info: usize,
+    salt_out: usize,
+    hash_out: usize,
+) -> bool {
+    write_u64_at(info, SH_NONE as u64);
+    let mut pos: usize = 0;
+    while pos < len {
+        let mut eol = pos;
+        while eol < len && read_u8_at(buf + eol) != 10u8 {
+            eol += 1;
+        }
+        let mut end = eol;
+        if end > pos && read_u8_at(buf + end - 1) == 13u8 {
+            end -= 1;
+        }
+        // Name is up to the first ':'.
+        let mut colon = pos;
+        while colon < end && read_u8_at(buf + colon) != 58u8 {
+            colon += 1;
+        }
+        if colon < end && colon - pos == nlen {
+            let mut same = true;
+            let mut q: usize = 0;
+            while q < nlen {
+                if read_u8_at(buf + pos + q) != read_u8_at(name + q) {
+                    same = false;
+                }
+                q += 1;
+            }
+            if same {
+                let rest = colon + 1;
+                // Legacy: feros1:<iters>:<salt hex>:<hash hex>
+                let after = expect_str(buf, rest, end, "feros1:");
+                if after != 0 {
+                    let p1 = parse_dec(buf, after, end, info + 8);
+                    if p1 == 0 || p1 >= end
+                        || read_u8_at(buf + p1) != 58u8
+                    {
+                        return false;
+                    }
+                    let iters = read_u64_at(info + 8) as usize;
+                    // Field widths: 32 hex salt, ':', 64 hex.
+                    if iters == 0 || iters > 200000
+                        || end - (p1 + 1) != 97
+                        || read_u8_at(buf + p1 + 33) != 58u8
+                    {
+                        return false;
+                    }
+                    if !hex_decode(buf + p1 + 1, 16, salt_out) {
+                        return false;
+                    }
+                    if !hex_decode(buf + p1 + 34, 32, hash_out) {
+                        return false;
+                    }
+                    write_u64_at(info, SH_FEROS1 as u64);
+                    write_u64_at(info + 32, 16u64);
+                    return true;
+                }
+                // Current: $argon2id$v=19$m=..,t=..,p=..$salt$tag
+                let mut cur = expect_str(buf, rest, end, "$argon2id$v=19$m=");
+                if cur == 0 {
+                    return false;
+                }
+                cur = parse_dec(buf, cur, end, info + 8);
+                if cur == 0 {
+                    return false;
+                }
+                cur = expect_str(buf, cur, end, ",t=");
+                if cur == 0 {
+                    return false;
+                }
+                cur = parse_dec(buf, cur, end, info + 16);
+                if cur == 0 {
+                    return false;
+                }
+                cur = expect_str(buf, cur, end, ",p=");
+                if cur == 0 {
+                    return false;
+                }
+                cur = parse_dec(buf, cur, end, info + 24);
+                if cur == 0 || cur >= end || read_u8_at(buf + cur) != 36u8 {
+                    return false;
+                }
+                cur += 1;
+                // Salt field up to the next '$'.
+                let salt_start = cur;
+                while cur < end && read_u8_at(buf + cur) != 36u8 {
+                    cur += 1;
+                }
+                if cur >= end {
+                    return false;
+                }
+                let slen = b64_decode(
+                    buf + salt_start,
+                    cur - salt_start,
+                    salt_out,
+                    32,
+                );
+                if slen < 8 {
+                    return false;
+                }
+                let hlen = b64_decode(buf + cur + 1, end - cur - 1, hash_out, 32);
+                if hlen != PW_TAG_LEN {
+                    return false;
+                }
+                let m = read_u64_at(info + 8) as usize;
+                let t = read_u64_at(info + 16) as usize;
+                let p = read_u64_at(info + 24) as usize;
+                if t == 0 || t > 10 || p == 0 || p > 4
+                    || m < p * 8 || m > 32768 || m * t > 131072
+                {
+                    return false;
+                }
+                write_u64_at(info, SH_ARGON2ID as u64);
+                write_u64_at(info + 32, slen as u64);
+                return true;
+            }
+        }
+        pos = eol + 1;
+    }
+    false
+}
+
+// Build the new /etc/shadow content in `out` (capacity
+// 1900): every existing line except `name`'s verbatim,
+// then name's Argon2id PHC line with the production
+// parameters. Returns the length, or 0 when it would not
+// fit (accounts are never silently dropped).
+fn shadow_build_argon(
+    buf: usize,
+    blen: usize,
+    name: usize,
+    nlen: usize,
+    salt: usize,
+    hash: usize,
+    out: usize,
+) -> usize {
+    let mut olen: usize = 0;
+    let mut pos: usize = 0;
+    while pos < blen {
+        let mut eol = pos;
+        while eol < blen && read_u8_at(buf + eol) != 10u8 {
+            eol += 1;
+        }
+        let mut colon = pos;
+        while colon < eol && read_u8_at(buf + colon) != 58u8 {
+            colon += 1;
+        }
+        let mut same = colon - pos == nlen;
+        if same {
+            let mut q: usize = 0;
+            while q < nlen {
+                if read_u8_at(buf + pos + q) != read_u8_at(name + q) {
+                    same = false;
+                }
+                q += 1;
+            }
+        }
+        if !same && eol > pos {
+            if olen + (eol - pos) + 1 > 1900 {
+                return 0;
+            }
+            copy_mem(out + olen, buf + pos, eol - pos);
+            olen += eol - pos;
+            write_u8_at(out + olen, 10u8);
+            olen += 1;
+        }
+        pos = eol + 1;
+    }
+    // name:$argon2id$v=19$m=8192,t=2,p=1$<salt>$<tag>\n
+    if olen + nlen + 120 > 1900 {
+        return 0;
+    }
+    copy_mem(out + olen, name, nlen);
+    olen += nlen;
+    olen = append_str(out, olen, ":$argon2id$v=19$m=");
+    olen = append_dec(out, olen, PW_ARGON_M);
+    olen = append_str(out, olen, ",t=");
+    olen = append_dec(out, olen, PW_ARGON_T);
+    olen = append_str(out, olen, ",p=");
+    olen = append_dec(out, olen, PW_ARGON_P);
+    write_u8_at(out + olen, 36u8);
+    olen += 1;
+    olen += b64_encode(salt, PW_SALT_LEN, out + olen);
+    write_u8_at(out + olen, 36u8);
+    olen += 1;
+    olen += b64_encode(hash, PW_TAG_LEN, out + olen);
+    write_u8_at(out + olen, 10u8);
+    olen += 1;
+    olen
+}
+
+// Argon2id with the production parameters, timed on the
+// 100 Hz tick counter and logged to serial (parameters and
+// duration only, never password material) so TCG/real
+// timing stays measurable from gate transcripts.
+fn pw_argon2id(
+    sched: usize,
+    pmm: &mut Pmm,
+    pass: usize,
+    plen: usize,
+    salt: usize,
+    slen: usize,
+    t: usize,
+    m: usize,
+    p: usize,
+    out: usize,
+) -> bool {
+    let t0 = st_get(sched, ST_TICKS);
+    let ok = argon2id(
+        &mut *pmm, pass, plen, salt, slen, pass, 0, pass, 0,
+        t, m, p, out, PW_TAG_LEN,
+    );
+    let dt = st_get(sched, ST_TICKS) - t0;
+    serial_write("argon2id m=");
+    serial_write_dec(m as u64);
+    serial_write(" t=");
+    serial_write_dec(t as u64);
+    serial_write(" p=");
+    serial_write_dec(p as u64);
+    serial_write(" ticks=");
+    serial_write_dec(dt as u64);
+    serial_write("\r\n");
+    ok
+}
+
+// RFC 9106 section 5.3 Argon2id test vector (password
+// 32x01, salt 16x02, secret 8x03, AD 12x04, m=32 KiB,
+// t=3, p=4, tag 32) plus the Blake2b-512("abc") vector.
+// Run once at boot; failure is fatal (test_exit) because
+// every password check depends on this code.
+fn argon2_selftest(pmm: &mut Pmm) -> bool {
+    let page = pmm.alloc_pages(1);
+    if page == 0 {
+        return false;
+    }
+    zero_page(page);
+    let pwd = page;
+    let salt = page + 64;
+    let secret = page + 128;
+    let ad = page + 192;
+    let tag = page + 256;
+    let bwork = page + 512;
+    let mut i: usize = 0;
+    while i < 32 {
+        write_u8_at(pwd + i, 1u8);
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        write_u8_at(salt + i, 2u8);
+        i += 1;
+    }
+    i = 0;
+    while i < 8 {
+        write_u8_at(secret + i, 3u8);
+        i += 1;
+    }
+    i = 0;
+    while i < 12 {
+        write_u8_at(ad + i, 4u8);
+        i += 1;
+    }
+    let ok = argon2id(
+        &mut *pmm, pwd, 32, salt, 16, secret, 8, ad, 12,
+        3, 32, 4, tag, 32,
+    );
+    let expect: [u8; 32] = [
+        13u8, 100u8, 13u8, 245u8, 141u8, 120u8, 118u8, 108u8,
+        8u8, 192u8, 55u8, 163u8, 74u8, 139u8, 83u8, 201u8,
+        208u8, 30u8, 240u8, 69u8, 45u8, 117u8, 182u8, 94u8,
+        181u8, 37u8, 32u8, 233u8, 107u8, 1u8, 230u8, 89u8,
+    ];
+    let mut good = ok;
+    i = 0;
+    while i < 32 {
+        if read_u8_at(tag + i) != expect[i] {
+            good = false;
+        }
+        i += 1;
+    }
+    // Blake2b-512("abc") first 16 bytes (RFC 7693).
+    let abc = page + 320;
+    write_u8_at(abc, 97u8);
+    write_u8_at(abc + 1, 98u8);
+    write_u8_at(abc + 2, 99u8);
+    blake2b(abc, 3, tag, 64, bwork);
+    let bexpect: [u8; 16] = [
+        186u8, 128u8, 165u8, 63u8, 152u8, 28u8, 77u8, 13u8,
+        106u8, 39u8, 151u8, 182u8, 159u8, 18u8, 246u8, 233u8,
+    ];
+    i = 0;
+    while i < 16 {
+        if read_u8_at(tag + i) != bexpect[i] {
+            good = false;
+        }
+        i += 1;
+    }
+    zero_page(page);
+    let _f = pmm.free_pages(page, 1);
+    good
+}
+
 // Read a whole small file as root in main context. Returns
 // length or -1. Caller holds no lock; this takes it.
 fn read_file_main(vfs: usize, path: &str, buf: usize, max: usize) -> i64 {
@@ -13925,82 +15447,16 @@ fn write_file_main(
     n == len as i64
 }
 
-// Find `name`'s shadow fields in buf[0..len]. On success writes
-// iters/salt/hash into the out buffers and returns true; locked
-// or absent accounts return false.
-fn shadow_lookup(
-    buf: usize,
-    len: usize,
-    name: usize,
-    nlen: usize,
-    iters_out: usize,
-    salt_out: usize,
-    hash_out: usize,
-) -> bool {
-    let mut pos: usize = 0;
-    while pos < len {
-        let mut eol = pos;
-        while eol < len && read_u8_at(buf + eol) != 10u8 {
-            eol += 1;
-        }
-        // Fields split by ':'; field 0 is the name.
-        let mut fpos: usize = pos;
-        let mut field: usize = 0;
-        let mut starts: [usize; 6] = [0, 0, 0, 0, 0, 0];
-        let mut lens: [usize; 6] = [0, 0, 0, 0, 0, 0];
-        let mut i = pos;
-        while i <= eol && field < 6 {
-            if i == eol || read_u8_at(buf + i) == 58u8 {
-                starts[field] = fpos;
-                lens[field] = i - fpos;
-                field += 1;
-                fpos = i + 1;
-            }
-            i += 1;
-        }
-        if field >= 5 && lens[0] == nlen {
-            let mut same = true;
-            let mut q: usize = 0;
-            while q < nlen {
-                if read_u8_at(buf + starts[0] + q) != read_u8_at(name + q) {
-                    same = false;
-                }
-                q += 1;
-            }
-            if same {
-                if !range_eq_str(buf + starts[1], lens[1], "feros1") {
-                    return false;
-                }
-                let mut iters: usize = 0;
-                q = 0;
-                while q < lens[2] {
-                    let b = read_u8_at(buf + starts[2] + q);
-                    if b < 48u8 || b > 57u8 {
-                        return false;
-                    }
-                    iters = iters * 10 + (b - 48u8) as usize;
-                    q += 1;
-                }
-                if iters == 0 || lens[3] != 32 || lens[4] != 64 {
-                    return false;
-                }
-                write_u64_at(iters_out, iters as u64);
-                if !hex_decode(buf + starts[3], 16, salt_out) {
-                    return false;
-                }
-                return hex_decode(buf + starts[4], 32, hash_out);
-            }
-        }
-        pos = eol + 1;
-    }
-    false
-}
-
 // SYS_AUTH: verify name/password against /etc/shadow in main
 // context, so the caller never reads the shadow file. On
 // success records TA_AUTH (uid+1) for a following SYS_SETUID
-// and returns uid | gid<<32; otherwise -1. A dummy hash runs
-// for unknown/locked users to blunt timing probing.
+// and returns uid | gid<<32; otherwise -1. Unknown/locked/
+// malformed entries burn a full production Argon2id to
+// blunt timing probing. A legacy feros1 entry that verifies
+// is upgraded to Argon2id in place before returning (the
+// login still succeeds if the upgrade write fails; it is
+// retried on the next login). The password copy in scratch
+// is zeroed on every path.
 fn auth_handle(
     sched: usize,
     vfs: usize,
@@ -14015,56 +15471,100 @@ fn auth_handle(
     }
     let name = scratch + 2048;
     let pass = scratch + 2176;
+    zero_mem(pass, 128);
     let nlen_i = copy_user_cstr_from(sched, caller, user_va, name, 63);
     let plen_i = copy_user_cstr_from(sched, caller, pass_va, pass, 127);
-    if nlen_i <= 0 || plen_i <= 0 {
-        return -1;
-    }
-    let nlen = nlen_i as usize;
-    let plen = plen_i as usize;
-    let ug = lookup_user(vfs, sched, &mut *pmm, name);
-    let buf = scratch + 2560;
-    let blen = read_file_main(vfs, "/etc/shadow", buf, 1400);
-    let salt = scratch + 2304;
-    let want = scratch + 2336;
-    let got = scratch + 2368;
-    let iters_p = scratch + 2400;
-    let mut ok = false;
-    if blen > 0
-        && shadow_lookup(buf, blen as usize, name, nlen, iters_p, salt, want)
-    {
-        let iters = read_u64_at(iters_p) as usize;
-        pw_hash(salt, pass, plen, iters, got);
-        let mut diff: usize = 0;
-        let mut i: usize = 0;
-        while i < 32 {
-            diff = diff | (read_u8_at(got + i) as usize
-                ^ read_u8_at(want + i) as usize);
-            i += 1;
+    let mut result: i64 = -1;
+    if nlen_i > 0 && plen_i > 0 {
+        let nlen = nlen_i as usize;
+        let plen = plen_i as usize;
+        let ug = lookup_user(vfs, sched, &mut *pmm, name);
+        let buf = scratch + 2560;
+        let blen = read_file_main(vfs, "/etc/shadow", buf, 1400);
+        let salt = scratch + 2304;
+        let want = scratch + 2336;
+        let got = scratch + 2368;
+        let info = scratch + 2400;
+        let mut ok = false;
+        let mut kind: usize = SH_NONE;
+        if blen > 0
+            && shadow_lookup2(buf, blen as usize, name, nlen, info, salt, want)
+        {
+            kind = read_u64_at(info) as usize;
+            if kind == SH_ARGON2ID {
+                let m = read_u64_at(info + 8) as usize;
+                let t = read_u64_at(info + 16) as usize;
+                let p = read_u64_at(info + 24) as usize;
+                let slen = read_u64_at(info + 32) as usize;
+                if pw_argon2id(sched, &mut *pmm, pass, plen, salt, slen, t, m, p, got) {
+                    ok = ct_eq(got, want, PW_TAG_LEN);
+                }
+            } else if kind == SH_FEROS1 {
+                let iters = read_u64_at(info + 8) as usize;
+                pw_hash(salt, pass, plen, iters, got);
+                ok = ct_eq(got, want, PW_TAG_LEN);
+            }
+        } else {
+            // Unknown/locked/malformed: burn the same work as
+            // a production verify.
+            let mut i: usize = 0;
+            while i < PW_SALT_LEN {
+                write_u8_at(salt + i, i as u8);
+                i += 1;
+            }
+            let _d = pw_argon2id(
+                sched, &mut *pmm, pass, plen, salt, PW_SALT_LEN,
+                PW_ARGON_T, PW_ARGON_M, PW_ARGON_P, got,
+            );
         }
-        ok = diff == 0;
-    } else {
-        // Unknown/locked: burn the same work.
-        let mut i: usize = 0;
-        while i < 16 {
-            write_u8_at(salt + i, i as u8);
-            i += 1;
+        if ok && ug != 18446744073709551615usize {
+            if kind == SH_FEROS1 {
+                // Upgrade-on-login: fresh salt from the
+                // getrandom source, Argon2id hash, rewrite
+                // shadow preserving other lines.
+                kernel_fill_random(
+                    st_get(sched, ST_DRV), sched, salt, PW_SALT_LEN,
+                );
+                let mut upgraded = false;
+                if pw_argon2id(
+                    sched, &mut *pmm, pass, plen, salt, PW_SALT_LEN,
+                    PW_ARGON_T, PW_ARGON_M, PW_ARGON_P, got,
+                ) {
+                    let out = scratch + 32;
+                    let olen = shadow_build_argon(
+                        buf, blen as usize, name, nlen, salt, got, out,
+                    );
+                    if olen > 0
+                        && write_file_main(vfs, "/etc/shadow", out, olen, 384)
+                    {
+                        upgraded = true;
+                    }
+                }
+                if upgraded {
+                    serial_write("auth: feros1 entry upgraded to argon2id\r\n");
+                } else {
+                    serial_write("auth: feros1 upgrade failed, will retry\r\n");
+                }
+            }
+            let uid = ug & 65535;
+            let gid = (ug >> 16) & 65535;
+            ta_set(sched, TA_AUTH, caller, uid + 1);
+            result = (uid | (gid * 4294967296)) as i64;
         }
-        pw_hash(salt, pass, plen, PW_ITERS, got);
+        zero_mem(got, 32);
+        zero_mem(want, 32);
     }
-    if !ok || ug == 18446744073709551615usize {
-        return -1;
-    }
-    let uid = ug & 65535;
-    let gid = (ug >> 16) & 65535;
-    ta_set(sched, TA_AUTH, caller, uid + 1);
-    (uid | (gid * 4294967296)) as i64
+    zero_mem(pass, 128);
+    result
 }
 
 // SYS_SETPASS: set name's password. Root may set anyone's; a
 // non-root caller must have just authenticated as that user
-// (TA_AUTH from SYS_AUTH, consumed here). Rewrites /etc/shadow
-// (0600) preserving other lines.
+// (TA_AUTH from SYS_AUTH, consumed here). Hashes with
+// Argon2id (production parameters, fresh 16-byte salt from
+// the SYS_GETRANDOM source) and rewrites /etc/shadow (0600)
+// preserving other lines. Used by setup, passwd and
+// useradd; the password copy is zeroed on every path.
 fn setpass_handle(
     sched: usize,
     vfs: usize,
@@ -14079,109 +15579,58 @@ fn setpass_handle(
     }
     let name = scratch + 2048;
     let pass = scratch + 2176;
+    zero_mem(pass, 128);
     let nlen_i = copy_user_cstr_from(sched, caller, user_va, name, 63);
     let plen_i = copy_user_cstr_from(sched, caller, pass_va, pass, 127);
-    if nlen_i <= 0 || plen_i <= 0 {
-        return -1;
-    }
-    let nlen = nlen_i as usize;
-    let plen = plen_i as usize;
-    let ug = lookup_user(vfs, sched, &mut *pmm, name);
-    if ug == 18446744073709551615usize {
-        return -1;
-    }
-    let uid = ug & 65535;
-    let caller_uid = ta_get(sched, TA_UID, caller);
-    if caller_uid != 0 {
-        if ta_get(sched, TA_AUTH, caller) != uid + 1 {
-            return ERR_PERM;
-        }
-        ta_set(sched, TA_AUTH, caller, 0);
-    }
-    // Salt: xorshift seeded from RTC epoch + ticks + a counter.
-    // There is no RNG device yet (no virtio-rng); this is weak
-    // entropy and is documented as such in PHASE-C.md.
-    let ctr = st_get(sched, ST_DEFER_A0);
-    st_set(sched, ST_DEFER_A0, ctr + 1);
-    let mut seed = st_get(sched, ST_RTC_EPOCH)
-        ^ (st_get(sched, ST_TICKS) * 2654435761)
-        ^ (ctr * 40503)
-        ^ 2246822519usize;
-    let salt = scratch + 2304;
-    let mut i: usize = 0;
-    while i < 16 {
-        seed = seed ^ (seed * 8192);
-        seed = seed ^ (seed >> 7);
-        seed = seed ^ (seed * 131072);
-        write_u8_at(salt + i, (seed >> 24) as u8);
-        i += 1;
-    }
-    let hash = scratch + 2368;
-    pw_hash(salt, pass, plen, PW_ITERS, hash);
-    // Build the new shadow: other lines verbatim + our line.
-    let buf = scratch + 2560;
-    let blen = read_file_main(vfs, "/etc/shadow", buf, 1400);
-    let out = scratch + 32;
-    let mut olen: usize = 0;
-    if blen > 0 {
-        let mut pos: usize = 0;
-        while pos < blen as usize {
-            let mut eol = pos;
-            while eol < blen as usize && read_u8_at(buf + eol) != 10u8 {
-                eol += 1;
+    let mut result: i64 = -1;
+    if nlen_i > 0 && plen_i > 0 {
+        let nlen = nlen_i as usize;
+        let plen = plen_i as usize;
+        let ug = lookup_user(vfs, sched, &mut *pmm, name);
+        if ug != 18446744073709551615usize {
+            let uid = ug & 65535;
+            let caller_uid = ta_get(sched, TA_UID, caller);
+            let mut allowed = caller_uid == 0;
+            if !allowed && ta_get(sched, TA_AUTH, caller) == uid + 1 {
+                ta_set(sched, TA_AUTH, caller, 0);
+                allowed = true;
             }
-            let mut colon = pos;
-            while colon < eol && read_u8_at(buf + colon) != 58u8 {
-                colon += 1;
-            }
-            let mut same = colon - pos == nlen;
-            if same {
-                let mut q: usize = 0;
-                while q < nlen {
-                    if read_u8_at(buf + pos + q) != read_u8_at(name + q) {
-                        same = false;
+            if !allowed {
+                result = ERR_PERM;
+            } else {
+                let salt = scratch + 2304;
+                let hash = scratch + 2368;
+                kernel_fill_random(
+                    st_get(sched, ST_DRV), sched, salt, PW_SALT_LEN,
+                );
+                if pw_argon2id(
+                    sched, &mut *pmm, pass, plen, salt, PW_SALT_LEN,
+                    PW_ARGON_T, PW_ARGON_M, PW_ARGON_P, hash,
+                ) {
+                    let buf = scratch + 2560;
+                    let blen = read_file_main(vfs, "/etc/shadow", buf, 1400);
+                    let out = scratch + 32;
+                    let olen = shadow_build_argon(
+                        buf,
+                        if blen > 0 { blen as usize } else { 0 },
+                        name,
+                        nlen,
+                        salt,
+                        hash,
+                        out,
+                    );
+                    if olen > 0
+                        && write_file_main(vfs, "/etc/shadow", out, olen, 384)
+                    {
+                        result = 0;
                     }
-                    q += 1;
                 }
+                zero_mem(hash, 32);
             }
-            if !same && olen + (eol - pos) + 1 < 1900 {
-                let mut q = pos;
-                while q < eol {
-                    write_u8_at(out + olen, read_u8_at(buf + q));
-                    olen += 1;
-                    q += 1;
-                }
-                write_u8_at(out + olen, 10u8);
-                olen += 1;
-            }
-            pos = eol + 1;
         }
     }
-    let mut q: usize = 0;
-    while q < nlen {
-        write_u8_at(out + olen, read_u8_at(name + q));
-        olen += 1;
-        q += 1;
-    }
-    let mid = ":feros1:20000:";
-    q = 0;
-    while q < mid.len() as usize {
-        write_u8_at(out + olen, mid[q] as u8);
-        olen += 1;
-        q += 1;
-    }
-    hex_encode(salt, 16, out + olen);
-    olen += 32;
-    write_u8_at(out + olen, 58u8);
-    olen += 1;
-    hex_encode(hash, 32, out + olen);
-    olen += 64;
-    write_u8_at(out + olen, 10u8);
-    olen += 1;
-    if write_file_main(vfs, "/etc/shadow", out, olen, 384) {
-        return 0;
-    }
-    return -1;
+    zero_mem(pass, 128);
+    result
 }
 
 // Parse /etc/firewall into the driver-page rule table.
@@ -15166,11 +16615,17 @@ fn main() {
         kbd_decode(drv, 30u8);
         let d8 = kbd_pop(drv);
         kbd_decode(drv, 224u8); // 0xE0 prefix
-        kbd_decode(drv, 72u8); // extended key: ignored
+        kbd_decode(drv, 72u8); // extended Up arrow (Desktop UI)
         let d9 = kbd_pop(drv);
+        kbd_decode(drv, 1u8); // Esc
+        let d10 = kbd_pop(drv);
+        kbd_decode(drv, 42u8); // shift make
+        kbd_decode(drv, 15u8); // Shift+Tab
+        let d11 = kbd_pop(drv);
+        kbd_decode(drv, 170u8); // shift break
         t4.check(
             "kbd_decode_unit",
-            d1 == 97 && d2 == 49 && d3 == 65 && d4 == 97 && d5 == 10 && d6 == -1 && d7 == 65 && d8 == 97 && d9 == -1,
+            d1 == 97 && d2 == 49 && d3 == 65 && d4 == 97 && d5 == 10 && d6 == -1 && d7 == 65 && d8 == 97 && d9 == 128 && d10 == 27 && d11 == 132,
         );
     } else {
         t4.skip("kbd_decode_unit");
@@ -16099,6 +17554,15 @@ fn main() {
         vga_write_at("F8 PASS", 8);
     } else {
         vga_write_at("F8 FAIL", 8);
+        test_exit(false);
+    }
+
+    // Argon2id/Blake2b RFC test vectors (password hashing
+    // depends on this code; a failure is fatal, not a skip).
+    if argon2_selftest(&mut pmm) {
+        serial_write("ARGON2ID RFC9106 vector PASS\r\n");
+    } else {
+        serial_write("ARGON2ID RFC9106 vector FAIL\r\n");
         test_exit(false);
     }
 

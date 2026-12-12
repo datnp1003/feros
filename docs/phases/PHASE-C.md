@@ -110,39 +110,79 @@ QEMU with code 33.
   only that uid and consumes it. There are no setuid binaries.
   After dropping privileges, login cannot regain root.
 
-### Password hashing: `feros1`, not Argon2id
+### Password hashing: Argon2id (replaced `feros1`, 2026-12-12)
 
-Argon2id was the design target (§10) and is **not** implemented.
-It needs Blake2b, memory-hard block filling with data-dependent
-and data-independent addressing, lanes/slices, and test-vector
-verification; that was judged too large and too easy to get
-wrong in freestanding Ferra for this phase. Instead:
+Phase C originally shipped `feros1` (salted iterated SHA-256,
+20,000 iterations) because Argon2id needs Blake2b, memory-hard
+block filling with data-dependent and data-independent
+addressing, lanes/slices, and test-vector verification. That
+work is now done: Argon2id v=19 is implemented in pure Ferra
+in the kernel (`kernel/main.fer`, Blake2b core included,
+written from RFC 9106), and every password path goes through
+it because they all funnel into the kernel: setup
+(`SYS_SETPASS`), console login and desktop sign-in
+(`SYS_AUTH`), `passwd`, `useradd`, and SSH password auth
+(`SYS_AUTH` from sshd).
 
-- 16-byte salt, `h0 = SHA256(salt || password)`,
-  `hi = SHA256(h(i-1) || salt)`, **20,000 iterations**.
-- Shadow line: `name:feros1:20000:<salt hex>:<hash hex>`.
-  The scheme name leaves room to replace it with Argon2id later.
-- This is salted and iterated but **not memory-hard**: a GPU
-  attacker cracks it far faster than Argon2id. Do not treat it
-  as equivalent.
-- Salt entropy is weak (xorshift seeded from RTC epoch, ticks,
-  and a counter; there is no RNG device yet). Plaintext is
-  never stored; unknown/locked users run a dummy hash to blunt
-  timing probing; comparison accumulates byte differences.
-- Measured cost: one authentication took **13,879 ms** in QEMU
-  TCG in the users gate. That is usable but slow; on real
-  hardware the same iteration count is far cheaper. The count
-  is stored per-entry so it can be raised later.
+- Parameters: **m = 8192 KiB, t = 2, p = 1**, 16-byte salt,
+  32-byte tag. Shadow line (PHC string format, base64
+  without padding):
+  `name:$argon2id$v=19$m=8192,t=2,p=1$<salt>$<tag>`.
+- Honest parameter limit: this is **below** the RFC 9106
+  second recommended profile (64 MiB, t = 3, p = 4) and the
+  OWASP floor (~19 MiB, t = 2). FerOS is single-CPU (extra
+  lanes would only serialise) and is gated under QEMU TCG,
+  where the naive Ferra codegen is slow: m = 16 MiB, t = 3
+  measured 1449 guest ticks / ~56 s wall-clock for one hash
+  on the TCG gate host, which breaks SSH and desktop
+  sign-in usability. At m = 8 MiB, t = 2 one hash measured
+  457 guest ticks / ~19 s wall-clock under TCG (useradd
+  timing run, 2026-12-12). It is still memory-hard (8 MiB
+  per guess, vs. the non-memory-hard `feros1`), and the
+  parameters are stored per entry, so m can be raised on
+  real hardware without invalidating existing entries.
+  Stored parameters are honoured on verify within bounds
+  (m 8..32768 KiB, t 1..10, p 1..4, m·t ≤ 131072).
+- Memory: allocated from the PMM in 64 KiB chunks (not one
+  contiguous run, not the desktop/user heap), zeroed before
+  freeing. Lanes fill sequentially (correct Argon2
+  semantics, no parallelism).
+- Salt: 16 bytes from the same source as `SYS_GETRANDOM`
+  (`kernel_fill_random`: RDRAND when the CPU exposes it,
+  otherwise the documented xorshift64 fallback seeded from
+  RTC/ticks/MAC — weak entropy on CPUs without RDRAND,
+  unchanged from Phase D).
+- Verification: the RFC 9106 §5.3 Argon2id test vector
+  (including secret/AD inputs, m = 32 KiB, t = 3, p = 4)
+  and Blake2b-512("abc") run at every boot
+  (`ARGON2ID RFC9106 vector PASS` on serial; failure is
+  fatal). Tag comparison is constant-time; unknown/locked/
+  malformed entries burn a full production Argon2id verify;
+  password buffers are zeroed after use in the kernel and
+  in login/passwd/useradd/sshd/setup/desktop.
+- Migration: legacy `feros1` entries still verify (the
+  SHA-256 code is kept for that only) and are **upgraded to
+  Argon2id on successful login** with a fresh salt; a failed
+  upgrade write does not block the login and is retried next
+  time. No new `feros1` hashes are written. Gate:
+  `tests/qemu/phasec.sh migrate` seeds a pre-Argon2id disk
+  (alice + root as `feros1`) and proves wrong-password
+  rejection without upgrade, legacy login + upgrade, Argon2id
+  re-login, root upgrade, and a fully migrated shadow.
+- Each hash logs `argon2id m=8192 t=2 p=1 ticks=N` to serial
+  (parameters/duration only) so TCG timing stays measurable.
 
-Gate (`users`, 20/20, two boots): `useradd alice` assigns
-uid/gid 1000; shadow contains `alice:feros1:20000:` and not the
-plaintext; second boot presents the login prompt (13,065 ms in
-one run, 12,831 ms in another); wrong password rejected,
-correct password logs in; alice cannot read a root-owned 0600
-file or `/etc/shadow`, can read her own 0600 file, cannot halt;
-`passwd` changes her password; after logout the old password
-fails and the new one works; httpd keeps serving as `www`
-(curl 200) throughout.
+Gate (`users`, two boots): `useradd alice` assigns uid/gid
+1000; shadow contains `alice:$argon2id$v=19$m=8192,t=2,p=1$`
+and not the plaintext; second boot presents the login
+prompt; wrong password rejected, correct password logs in;
+alice cannot read a root-owned 0600 file or `/etc/shadow`,
+can read her own 0600 file, cannot halt; `passwd` changes
+her password; after logout the old password fails and the
+new one works; httpd keeps serving as `www` (curl 200)
+throughout. (Historical Phase C run, with `feros1`: users
+20/20, one authentication 13,879 ms under TCG.)
+Gate (`migrate`): see migration bullet above.
 
 ## 3. Package manager `ferra-pkg`
 
