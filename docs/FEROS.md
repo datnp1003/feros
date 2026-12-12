@@ -575,6 +575,11 @@ written and tested on Linux.
 - Scope for the first server: a **minimal TCP/IP stack written
   in Ferra** — IPv4, ARP, ICMP (ping), TCP (connect, listen,
   send, receive, close), UDP. No IPv6 in the first server.
+  **Phase D (2026-12-11)** added DHCP, DNS, IPv6 link-local +
+  loopback (ICMPv6/ND, UDP/TCP), HTTPS and SSH subsets, an
+  ACME HTTP-01 responder, and fail2ban; see PHASE-D.md for
+  measured gates and honest limits (slirp DNS remains blocked
+  by the F7 guest-UDP drop; no global IPv6/SLAAC yet).
 - The stack sits on virtio-net (§7.2) and exposes the socket
   syscalls (§6). The HTTP layer (§9.2) sits on top of the stack.
 - The stack is the heaviest part of FerOS and comes **last**,
@@ -604,11 +609,16 @@ written and tested on Linux.
    Linux/Windows underneath. This is the heaviest part and comes
    last.
 
-## 10. M8 — Security & users (was §17; after F8, design only, Dat 2026-12-10)
+## 10. M8 — Security & users (was §17; implemented in Phase C, 2026-12-11)
 
-> Status: **design only — nothing is implemented.** This section
-> applies only after the server phases F0–F8 pass and the server
-> is stable. Until then FerOS is a single-user OS.
+> Status: **implemented in Phase C** (see PHASE-C.md): per-process
+> uid/gid, `/etc/passwd` + `/etc/shadow`, login/useradd/passwd,
+> per-file owner/group/mode with VFS checks, httpd running as
+> `www` (uid 80). Password hashing is `feros1` (salted iterated
+> SHA-256, 20,000 iterations) — **not Argon2id yet**; the
+> argon2/bcrypt-class requirement below remains the target.
+> A disk with no ordinary users and no root password still boots
+> straight to the embedded root shell (recovery path, §10.1).
 
 ### 10.1 Single-user first
 
@@ -690,7 +700,18 @@ written and tested on Linux.
   on FerOS in the first server; programs are copied onto the
   disk image at build time.
 
-### 11.2 Packages, background services, and cron (direction proposed, Dat 2026-12-10 — not yet a design section)
+### 11.2 Packages, background services, and cron (implemented in Phase C, 2026-12-11)
+
+> Status: **implemented in Phase C** (see PHASE-C.md): daemon
+> supervision from `/etc/services/*.svc` with restart policies,
+> backoff, and `/var/log` log files (httpd and cron run this
+> way); `ferra-pkg` install/upgrade/remove/list from local
+> `.ferpkg` bundles with checksums and an installed database,
+> plus A/B kernel slots with activation/failure-count/fallback
+> bookkeeping (boot-time slot selection still needs a
+> bootloader); a default-deny firewall (`/etc/firewall`, `/bin/fw`);
+> and a cron daemon reading `/etc/crontab`, running jobs as the
+> named user. The design intent below is unchanged.
 
 - **Packages:** a package is one archive file (`.ferpkg` —
   binary + manifest + configuration files), installed with
@@ -705,19 +726,21 @@ written and tested on Linux.
   simple supervisor model, not a systemd-scale system.
 - **Cron:** one `cron` daemon runs in the background, reads
   `/etc/crontab` (time/minute/command), and spawns the command
-  when its time comes. Its logs go to `/var/log` — which does
-  not exist yet (§8.2), so cron also waits on the directory
-  tree being complete.
+  when its time comes. Its logs go to `/var/log` (added to the
+  tree in Phase C, §8.2).
 - **Impact note:** this whole subsection is a leaf (§2.2). The
   kernel never depends on packages, services, or cron, so a
   broken package or a bad cron job cannot break the OS.
 
-## 12. M10 — UI & GPU (was §19, §20; after F8, design only, Dat 2026-12-10)
+## 12. M10 — UI & GPU (was §19, §20; design Dat 2026-12-10, step 1 implemented in Phase E 2026-12-12)
 
 ### 12.1 UI layer (was §19)
 
-> Status: **design only — nothing is implemented.** UI work
-> starts only after the server phases F0–F8 pass (§13).
+> Status: **implemented in Phase E (2026-12-12)** — ring-3
+> display server/compositor, desktop shell and gui-apps clients,
+> virtio-input tablet + keyboard reroute. See PHASE-E.md for the
+> protocol, gates and honest limits (one window per client,
+> CPU compositing, no key-up events).
 
 - **UI lives in user space (ring 3), never in the kernel.**
   The layers, bottom-up:
@@ -756,10 +779,13 @@ written and tested on Linux.
 
 ### 12.2 GPU driver (was §20)
 
-> Status: **design only — nothing is implemented.** This section
+> Status: **step 1 (framebuffer) implemented in Phase E
+> (2026-12-12)** — modern-virtio transport, virtio-gpu 2D
+> resource at a fixed 1024×768, SYS_GPU claim/map/flush. Step 2
+> (2D/3D acceleration) is not started, and the 1920×1080 @ 60 Hz
+> acceptance gate below is not met. See PHASE-E.md. This section
 > extends §7; the GPU driver reuses the common driver interface
-> (`init`/`read`/`write`/`interrupt`, §7.1). It is not part of
-> the server phases F0–F8.
+> (`init`/`read`/`write`/`interrupt`, §7.1).
 
 #### 12.2.1 Two steps
 
@@ -924,3 +950,78 @@ after F8, not part of any phase above.
 - Packages / services / cron (§11.2) and partitions / mounts
   (§8.3): direction proposed 2026-12-10, not yet full design
   sections — to be written before they are implemented.
+
+## 16. Linux tools that need Ferra equivalents (rewrite/port)
+
+FerOS runs no Linux binaries (§14), so every familiar Linux tool
+must be rewritten in Ferra or ported to the FerOS syscall ABI.
+This is the register; each entry names the Linux original, what
+it is needed for, and when. Phase C (2026-12-11) delivered the
+package manager, firewall, cron, and login/useradd/passwd
+entries below (see PHASE-C.md for limits); Phase D
+(2026-12-11) delivered the SSH server subset, the fail2ban
+equivalent, and the ACME HTTP-01 responder (full ACME client
+still blocked; see PHASE-D.md).
+
+- **ACME client (Certbot equivalent)** — get and renew free TLS
+  certificates from Let's Encrypt so the F8 web server can serve
+  HTTPS on the internet. **Phase D: HTTP-01 challenge responder
+  done; full client blocked** on a public domain, an outbound
+  HTTPS client with CA validation, and JWS/order flow
+  (PHASE-D.md §7).
+- **SSH server (OpenSSH equivalent)** — remote login on port 22.
+  **Done as a subset in Phase D** (`/bin/sshd`: curve25519-sha256,
+  ECDSA P-256 host key, aes128-gcm, password auth, built-in
+  shell; no pty/publickey/sftp; PHASE-D.md §6).
+- **SSH client** — log in from FerOS to other machines. Same
+  dependencies as the SSH server. After F8.
+- **Package manager (`ferra-pkg`)** — install/upgrade/remove
+  `.ferpkg` bundles, A/B kernel upgrades with rollback (§11.2).
+  **Done in Phase C** (local bundles; A/B slot selection needs
+  a bootloader).
+- **Firewall (`iptables`/`nft` equivalent)** — open/close ports
+  by rules in `/etc/firewall`, default deny. **Done in Phase C**
+  (`/bin/fw`, reload without reboot).
+- **Cron daemon** — run scheduled jobs from `/etc/crontab`
+  (§11.2). **Done in Phase C** (supervised service, CMOS RTC
+  clock, no NTP yet).
+- **fail2ban equivalent** — watch auth logs (SSH, ...); ban an IP
+  via the firewall after repeated failed logins. **Done as a
+  subset in Phase D** (`/bin/fail2ban` + kernel ban list +
+  `fw bans|ban|unban`; network auth only, PHASE-D.md §8).
+- **login / useradd / passwd** — user management tools (§10).
+  **Done in Phase C** (plus `/bin/sh`).
+- **.NET Core runtime (CoreCLR)** — port, not rewrite: CoreCLR is
+  open source with a PAL layer, but mapping the PAL to FerOS
+  syscalls is months of work. Not in any phase yet; decide after
+  the server is stable (Dat, 2026-12-11).
+- **Shell tools (`ls`, `cat`, `echo`, `grep`, `curl`-like)** —
+  small Ferra programs; `ls`/`cat`/`echo` already exist as F6
+  shell built-ins. `grep`/HTTP client as needed.
+
+## 17. Editions: FerOS Server and FerOS Desktop (Dat, 2026-12-11)
+
+Two editions, **one source tree, one repo** — no separate
+codebases:
+
+- **FerOS Server** — kernel + shell + networking + web server,
+  no GUI. This is the current F0–F8 system.
+- **FerOS Desktop** — Server plus GPU driver, display server,
+  desktop, and GUI apps (§12). **Real since Phase E
+  (2026-12-12)**: `editions/desktop.toml` declares the full
+  Server set plus `virtio-gpu`, `display-server`, `desktop`,
+  `gui-apps` (and `guitest`); nothing is planned/MISSING. See
+  PHASE-E.md.
+
+The kernel is built **per package**: each driver, filesystem, and
+networking component is a module selected at build time (like
+Linux Kconfig, or `[features]` in `ferra.toml`). Loadable runtime
+modules (`.ko`-style) are later work.
+
+Each edition is just a **declaration** — e.g.
+`editions/server.toml` and `editions/desktop.toml` listing the
+kernel modules and user-space packages for that image. The build
+assembles the declared modules + packages into
+`feros-server.iso` / `feros-desktop.iso`, published as two
+release assets on the one GitHub repo. A new edition is a new
+declaration file, not new kernel code.

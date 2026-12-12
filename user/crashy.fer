@@ -1,0 +1,72 @@
+// crashy.fer — FerOS test daemon for the Phase C service gate.
+//
+// Prints one line, sleeps, exits with a chosen code so the
+// supervisor's restart policies can be observed:
+//   crashy [exit_code] [delay_ms]     (defaults: 1, 200)
+// restart=always / on-failure must restart it; restart=never
+// must not. Output goes to the service log file.
+
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_SLEEP: usize = 5;
+
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+fn poke(p: usize, i: usize, v: u8) {
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn peek(p: usize, i: usize) -> u8 {
+    unsafe { (p as *const u8).offset(i as isize).read() }
+}
+
+fn parse_num(p: usize) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    loop {
+        let b = peek(p, i);
+        if b < 48u8 || b > 57u8 {
+            break;
+        }
+        n = n * 10 + (b - 48u8) as usize;
+        i += 1;
+    }
+    n
+}
+
+// argv page convention (kernel exec_setup_argv): argc at
+// 0x2100000, argv pointers follow.
+const ARGV_BASE: usize = 100663296; // 0x6000000
+
+fn main() {
+    let mut buf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    let msg = "crashy run\n";
+    let mut i: usize = 0;
+    while i < msg.len() as usize {
+        poke(bp, i, msg[i] as u8);
+        i += 1;
+    }
+    sys_call(SYS_WRITE, 1, bp, msg.len() as usize);
+    let argc = unsafe { (ARGV_BASE as *const u64).read() } as usize;
+    let mut code: usize = 1;
+    let mut delay: usize = 200;
+    if argc > 1 {
+        let p = unsafe { ((ARGV_BASE + 16) as *const u64).read() } as usize;
+        code = parse_num(p);
+    }
+    if argc > 2 {
+        let p = unsafe { ((ARGV_BASE + 24) as *const u64).read() } as usize;
+        delay = parse_num(p);
+    }
+    sys_call(SYS_SLEEP, delay, 0, 0);
+    sys_call(SYS_EXIT, code, 0, 0);
+}

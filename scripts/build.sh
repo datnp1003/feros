@@ -1,201 +1,172 @@
 #!/bin/sh
-# scripts/build.sh — build the FerOS F2 kernel image (build/feros.elf).
+# scripts/build.sh — build a FerOS edition image from its declaration
+# (FEROS.md §17, Phase B; see PHASE-B.md).
 #
-#   1. Ferra (v3.1) compiles kernel/main.fer freestanding to GNU asm
-#      (build/kernel.s). Built with --boot multiboot2 so the generated
-#      _start saves %rbx (the Multiboot2 info / PVH start_info pointer)
-#      to __ferra_boot_info (V3.1.md §6.2); the boot stub jumps to
-#      _start as its 64-bit half (F1 decision, see F1.md). The Ferra
-#      --boot header is a second, inert Multiboot2 header in the
-#      image; the stub's header stays first (see kernel/boot.s).
-#   2. GNU as assembles the boot stub (build/boot.o), the F2 interrupt
-#      stubs (build/isr.o), and the Ferra asm (build/kernel.o).
-#   3. GNU ld links them with kernel/linker.ld: stub first at
-#      0x100000, entry = boot_entry.
+# Usage:
+#   ./scripts/build.sh              Server edition (editions/server.toml),
+#                           the default; legacy artifact paths kept
+#   ./scripts/build.sh server       same, explicit
+#   ./scripts/build.sh desktop      Desktop edition (editions/desktop.toml):
+#                           Server plus virtio-gpu module and the
+#                           display-server/desktop/gui-apps packages
+#                           (Phase E, see PHASE-E.md)
+#   ./scripts/build.sh check        Server edition + structural checks
+#   ./scripts/build.sh server check same, explicit
 #
-# Ferra-link note (F2): `ferra build --emit-asm` also runs its own
-# `as` + `ld` to produce build/kernel (which this script discards;
-# only build/kernel.s is used). That internal link cannot resolve
-# the three symbols that live in assembly — `isr_0` and
-# `sched_state_ptr` (kernel/isr.s) and `gdt` (kernel/boot.s, F3) —
-# so it fails with "undefined reference" AFTER emitting
-# build/kernel.s. That failure is expected and tolerated here, but
-# ONLY when (a) a fresh build/kernel.s was emitted and (b) the only
-# undefined references are those three known symbols. Any other
-# failure — a Ferra compile error, a stale .s, an assembly error,
-# or any other undefined symbol — aborts the build. The real link
-# is step 3 (GNU ld, with build/isr.o and build/boot.o), which
-# resolves all three; a genuinely missing symbol fails there
-# instead.
+# Variant builds (used by tests/qemu/phaseb.sh for the module-toggle
+# proof): FEROS_EDITION_FILE=<decl.toml> FEROS_OUT_DIR=<dir> ./scripts/build.sh
 #
-# Usage: ./scripts/build.sh            (from the repo root)
-#        ./scripts/build.sh check      (also run the structural checks)
+# What an edition build does:
+#   1. tools/edition.py validates the declaration against the
+#      module/package registry. Unknown names, duplicates, missing
+#      required components, and unmet dependencies are build errors.
+#   2. tools/edition.py generates <out>/kernel-main.fer from
+#      kernel/main.fer with the EDITION_* config constants rewritten
+#      from the declaration (edition name, networking on/off, httpd
+#      autostart on/off). Ferra compiles the generated source, so
+#      the declaration genuinely selects what the kernel runs.
+#   3. Only the declared user packages are built (user/*.fer).
+#   4. tools/mkferfs.py assembles the FerFS disk with only the
+#      declared packages plus /etc/edition (the manifest).
+#   5. scripts/make-iso.sh assembles the GRUB ISO (skipped with a warning
+#      if grub-mkrescue/xorriso are not installed).
+#
+# Artifacts: <out>/feros-<edition>.elf, feros-<edition>.img,
+# feros-<edition>.iso, edition-manifest.txt, edition.toml.
+# The default Server build uses <out>=build/ and also writes the
+# legacy paths build/feros.elf, build/test-disk.img, build/feros.iso
+# that scripts/check.sh and the tests/qemu/*.sh gates use. Other editions use
+# build/<edition>/ and never clobber the Server artifacts.
+#
+# Kernel compile notes (unchanged from F2/Phase A): Ferra 4.5.0
+# (pinned below) compiles the generated kernel source freestanding
+# to GNU asm (--emit-asm, --boot multiboot2 so _start saves %rbx to
+# __ferra_boot_info); GNU as/ld link boot stub + kernel + ISR stubs
+# with kernel/linker.ld. Ferra's own internal link cannot resolve
+# the three assembly symbols (isr_0, sched_state_ptr, gdt) and
+# fails AFTER emitting the .s — tolerated only when a fresh .s was
+# emitted and those are the only undefined references. User
+# programs are built the same way and linked at 0x2000000 with
+# user/<name>-gnu.ld; Ferra's own link output is discarded.
 set -e
 cd "$(dirname "$0")/.."
-FERRA="${FERRA:-$HOME/workspace/work/ferra-lang/release/ferra-3.1.0-linux-x86_64}"
+FERRA="${FERRA:-$HOME/workspace/work/ferra-lang/release/ferra-4.5.0-linux-x86_64}"
 
-mkdir -p build
+EDITION_ARG="server"
+DO_CHECK=""
+for a in "$@"; do
+    case "$a" in
+        server|desktop) EDITION_ARG="$a" ;;
+        check) DO_CHECK="check" ;;
+        *) echo "usage: ./scripts/build.sh [server|desktop] [check]" >&2; exit 2 ;;
+    esac
+done
+DECL="${FEROS_EDITION_FILE:-editions/$EDITION_ARG.toml}"
+if [ -n "$FEROS_OUT_DIR" ]; then
+    OUT="$FEROS_OUT_DIR"
+elif [ "$EDITION_ARG" = "server" ] && [ -z "$FEROS_EDITION_FILE" ]; then
+    OUT="build"
+else
+    OUT="build/$EDITION_ARG"
+fi
+mkdir -p "$OUT"
+
+# 1. Validate the declaration (unknown names are a build error).
+#    Planned components warn on stderr and are excluded from the
+#    module/package lists; they are never built or installed.
+eval "$(python3 tools/edition.py emit-shell "$DECL")"
+echo "building edition '$EDITION_NAME' from $DECL -> $OUT/"
+echo "  kernel modules: $EDITION_MODULES"
+echo "  packages: $EDITION_PACKAGES"
+if [ -n "$EDITION_PLANNED" ]; then
+    echo "  planned/missing (Phase E, NOT in this image): $EDITION_PLANNED"
+fi
+python3 tools/edition.py manifest "$DECL" > "$OUT/edition-manifest.txt"
+cp "$DECL" "$OUT/edition.toml"
+
+# 2. Generated kernel source + compile.
+python3 tools/edition.py generate-kernel "$DECL" kernel/main.fer "$OUT/kernel-main.fer"
 set +e
-"$FERRA" build kernel/main.fer --target freestanding-x86_64 --boot multiboot2 --emit-asm --output build/kernel > build/ferra-build.log 2>&1
+"$FERRA" build "$OUT/kernel-main.fer" --target freestanding-x86_64 --boot multiboot2 --emit-asm --output "$OUT/kernel" > "$OUT/ferra-build.log" 2>&1
 FERRA_CODE=$?
 set -e
 if [ "$FERRA_CODE" -ne 0 ]; then
-    # Tolerate only the known Ferra-internal link failure (see above).
-    if [ ! -f build/kernel.s ] || [ build/kernel.s -ot kernel/main.fer ]; then
+    if [ ! -f "$OUT/kernel.s" ] || [ "$OUT/kernel.s" -ot "$OUT/kernel-main.fer" ]; then
         echo "Ferra build failed (no fresh asm output):"
-        cat build/ferra-build.log
+        cat "$OUT/ferra-build.log"
         exit 1
     fi
-    UNDEF=$(grep -o "undefined reference to \`[^']*'" build/ferra-build.log \
+    UNDEF=$(grep -o "undefined reference to \`[^']*'" "$OUT/ferra-build.log" \
         | sed "s/.*\`//;s/'//" | sort -u | tr '\n' ' ')
     if [ "$UNDEF" != "gdt isr_0 sched_state_ptr " ]; then
         echo "Ferra build failed (unexpected undefined references: $UNDEF):"
-        cat build/ferra-build.log
+        cat "$OUT/ferra-build.log"
         exit 1
     fi
     echo "note: Ferra's own link step cannot resolve isr.s symbols (expected); linking with GNU ld below"
 fi
-as kernel/boot.s -o build/boot.o
-as kernel/isr.s -o build/isr.o
-as build/kernel.s -o build/kernel.o
-ld -T kernel/linker.ld build/boot.o build/kernel.o build/isr.o -o build/feros.elf
-echo "built build/feros.elf"
+as kernel/boot.s -o "$OUT/boot.o"
+as kernel/isr.s -o "$OUT/isr.o"
+as "$OUT/kernel.s" -o "$OUT/kernel.o"
+ld -T kernel/linker.ld "$OUT/boot.o" "$OUT/kernel.o" "$OUT/isr.o" -o "$OUT/feros-$EDITION_NAME.elf"
+echo "built $OUT/feros-$EDITION_NAME.elf ($(wc -c < "$OUT/feros-$EDITION_NAME.elf") bytes)"
 
-# F5: the ring-3 hello program for the ELF-loader test
-# (user/hello.fer). Built like the kernel: Ferra emits GNU asm
-# (--emit-asm, because `int` is rejected by the direct emitter),
-# then GNU as + ld with user/hello-gnu.ld place the single
-# PT_LOAD at USER_LOAD_BASE (0x2000000). Ferra's own link step
-# also produces build/hello, but at the kernel's address
-# (0x100000) — the wrong load address for a user program — so
-# it is ignored here; build/hello.elf is the image
-# tools/mkferfs.py installs as /bin/hello.
-set +e
-"$FERRA" build user/hello.fer --target freestanding-x86_64 --emit-asm --output build/hello > build/hello-build.log 2>&1
-HELLO_CODE=$?
-set -e
-if [ "$HELLO_CODE" -ne 0 ] || [ ! -f build/hello.s ] || [ build/hello.s -ot user/hello.fer ]; then
-    echo "Ferra hello build failed:"
-    cat build/hello-build.log
-    exit 1
-fi
-as build/hello.s -o build/hello.o
-ld -T user/hello-gnu.ld build/hello.o -o build/hello.elf
-HELLO_ENTRY=$(readelf -h build/hello.elf | awk '/Entry point/ {print $NF}')
-if [ "$HELLO_ENTRY" != "0x2000000" ]; then
-    echo "hello.elf entry is $HELLO_ENTRY, expected 0x2000000"
-    exit 1
-fi
-echo "built build/hello.elf (entry $HELLO_ENTRY)"
+# 3. Declared user packages only. "shell" is kernel-embedded.
+for pkg in $EDITION_PACKAGES; do
+    if [ "$pkg" = "shell" ]; then
+        continue
+    fi
+    set +e
+    "$FERRA" build "user/$pkg.fer" --target freestanding-x86_64 --emit-asm --output "$OUT/$pkg" > "$OUT/$pkg-build.log" 2>&1
+    PKG_CODE=$?
+    set -e
+    if [ "$PKG_CODE" -ne 0 ] || [ ! -f "$OUT/$pkg.s" ] || [ "$OUT/$pkg.s" -ot "user/$pkg.fer" ]; then
+        echo "Ferra $pkg build failed:"
+        cat "$OUT/$pkg-build.log"
+        exit 1
+    fi
+    # Phase D: crypto programs get a free-list allocator (the
+    # stock bump allocator OOMs inside one P-256 operation).
+    case "$pkg" in
+        httpsd|sshd|cryptotest|desktop|gui-apps) python3 tools/patch-alloc.py "$OUT/$pkg.s" ;;
+    esac
+    as "$OUT/$pkg.s" -o "$OUT/$pkg.o"
+    ld -T "user/$pkg-gnu.ld" "$OUT/$pkg.o" -o "$OUT/$pkg.elf"
+    # The loader only reads PT_LOAD, so strip the symbol table
+    # (keeps every package under the FerFS max file size).
+    strip "$OUT/$pkg.elf"
+    ENTRY=$(readelf -h "$OUT/$pkg.elf" | awk '/Entry point/ {print $NF}')
+    if [ "$ENTRY" != "0x2000000" ]; then
+        echo "$pkg.elf entry is $ENTRY, expected 0x2000000"
+        exit 1
+    fi
+    echo "built $OUT/$pkg.elf (entry $ENTRY)"
+done
 
-# F6: the ring-3 args program (user/args.fer) — prints its argv
-# from the F6 argv page. Built exactly like hello.elf above.
-set +e
-"$FERRA" build user/args.fer --target freestanding-x86_64 --emit-asm --output build/args > build/args-build.log 2>&1
-ARGS_CODE=$?
-set -e
-if [ "$ARGS_CODE" -ne 0 ] || [ ! -f build/args.s ] || [ build/args.s -ot user/args.fer ]; then
-    echo "Ferra args build failed:"
-    cat build/args-build.log
-    exit 1
-fi
-as build/args.s -o build/args.o
-ld -T user/args-gnu.ld build/args.o -o build/args.elf
-ARGS_ENTRY=$(readelf -h build/args.elf | awk '/Entry point/ {print $NF}')
-if [ "$ARGS_ENTRY" != "0x2000000" ]; then
-    echo "args.elf entry is $ARGS_ENTRY, expected 0x2000000"
-    exit 1
-fi
-echo "built build/args.elf (entry $ARGS_ENTRY)"
+# 4. FerFS disk image with only the declared packages.
+PKG_CSV=$(echo "$EDITION_PACKAGES" | tr ' ' ',')
+python3 tools/mkferfs.py --packages "$PKG_CSV" --builddir "$OUT" \
+    --edition-manifest "$OUT/edition-manifest.txt" \
+    "$OUT/feros-$EDITION_NAME.img" \
+    "$OUT/hello.elf" "$OUT/args.elf" "$OUT/nettest.elf" \
+    "$OUT/dnstest.elf" "$OUT/netlisten.elf" "$OUT/httpd.elf"
 
-# F7: the ring-3 socket test program (user/nettest.fer) — the
-# client half of the socket gates. Built exactly like hello.elf
-# above; tools/mkferfs.py installs it as /bin/nettest.
-set +e
-"$FERRA" build user/nettest.fer --target freestanding-x86_64 --emit-asm --output build/nettest > build/nettest-build.log 2>&1
-NETTEST_CODE=$?
-set -e
-if [ "$NETTEST_CODE" -ne 0 ] || [ ! -f build/nettest.s ] || [ build/nettest.s -ot user/nettest.fer ]; then
-    echo "Ferra nettest build failed:"
-    cat build/nettest-build.log
-    exit 1
+# 5. GRUB ISO (optional tooling; warn and continue without it).
+if ./scripts/make-iso.sh "$OUT/feros-$EDITION_NAME.elf" "$OUT/feros-$EDITION_NAME.iso"; then
+    :
+else
+    echo "warning: ISO not built (see scripts/make-iso.sh message above); kernel ELF + disk image are ready"
 fi
-as build/nettest.s -o build/nettest.o
-ld -T user/nettest-gnu.ld build/nettest.o -o build/nettest.elf
-NETTEST_ENTRY=$(readelf -h build/nettest.elf | awk '/Entry point/ {print $NF}')
-if [ "$NETTEST_ENTRY" != "0x2000000" ]; then
-    echo "nettest.elf entry is $NETTEST_ENTRY, expected 0x2000000"
-    exit 1
-fi
-echo "built build/nettest.elf (entry $NETTEST_ENTRY)"
 
-# F7 diagnostic: the ring-3 DNS query program (user/dnstest.fer).
-# Built like nettest.elf; tools/mkferfs.py installs it as
-# /bin/dnstest. Used to test whether slirp forwards guest UDP.
-set +e
-"$FERRA" build user/dnstest.fer --target freestanding-x86_64 --emit-asm --output build/dnstest > build/dnstest-build.log 2>&1
-DNSTEST_CODE=$?
-set -e
-if [ "$DNSTEST_CODE" -ne 0 ] || [ ! -f build/dnstest.s ] || [ build/dnstest.s -ot user/dnstest.fer ]; then
-    echo "Ferra dnstest build failed:"
-    cat build/dnstest-build.log
-    exit 1
+# Legacy paths for the default Server build (scripts/check.sh, qemu gates).
+if [ "$OUT" = "build" ]; then
+    cp "$OUT/feros-$EDITION_NAME.elf" build/feros.elf
+    cp "$OUT/feros-$EDITION_NAME.img" build/test-disk.img
+    if [ -f "$OUT/feros-$EDITION_NAME.iso" ]; then
+        cp "$OUT/feros-$EDITION_NAME.iso" build/feros.iso
+    fi
 fi
-as build/dnstest.s -o build/dnstest.o
-ld -T user/dnstest-gnu.ld build/dnstest.o -o build/dnstest.elf
-DNSTEST_ENTRY=$(readelf -h build/dnstest.elf | awk '/Entry point/ {print $NF}')
-if [ "$DNSTEST_ENTRY" != "0x2000000" ]; then
-    echo "dnstest.elf entry is $DNSTEST_ENTRY, expected 0x2000000"
-    exit 1
-fi
-echo "built build/dnstest.elf (entry $DNSTEST_ENTRY)"
 
-# F7: the ring-3 TCP listen server (user/netlisten.fer) — the
-# server half of the listen gate. Built like nettest.elf;
-# tools/mkferfs.py installs it as /bin/netlisten.
-set +e
-"$FERRA" build user/netlisten.fer --target freestanding-x86_64 --emit-asm --output build/netlisten > build/netlisten-build.log 2>&1
-NETLISTEN_CODE=$?
-set -e
-if [ "$NETLISTEN_CODE" -ne 0 ] || [ ! -f build/netlisten.s ] || [ build/netlisten.s -ot user/netlisten.fer ]; then
-    echo "Ferra netlisten build failed:"
-    cat build/netlisten-build.log
-    exit 1
-fi
-as build/netlisten.s -o build/netlisten.o
-ld -T user/netlisten-gnu.ld build/netlisten.o -o build/netlisten.elf
-NETLISTEN_ENTRY=$(readelf -h build/netlisten.elf | awk '/Entry point/ {print $NF}')
-if [ "$NETLISTEN_ENTRY" != "0x2000000" ]; then
-    echo "netlisten.elf entry is $NETLISTEN_ENTRY, expected 0x2000000"
-    exit 1
-fi
-echo "built build/netlisten.elf (entry $NETLISTEN_ENTRY)"
-
-# F8: the ring-3 web server (user/httpd.fer) — the HTTP server
-# that runs on FerOS. Built like netlisten.elf;
-# tools/mkferfs.py installs it as /bin/httpd.
-set +e
-"$FERRA" build user/httpd.fer --target freestanding-x86_64 --emit-asm --output build/httpd > build/httpd-build.log 2>&1
-HTTPD_CODE=$?
-set -e
-if [ "$HTTPD_CODE" -ne 0 ] || [ ! -f build/httpd.s ] || [ build/httpd.s -ot user/httpd.fer ]; then
-    echo "Ferra httpd build failed:"
-    cat build/httpd-build.log
-    exit 1
-fi
-as build/httpd.s -o build/httpd.o
-ld -T user/httpd-gnu.ld build/httpd.o -o build/httpd.elf
-# Strip the symbol table: httpd.elf is near the FerFS max file
-# size (136192 bytes) and the loader only reads PT_LOAD segments,
-# so .symtab/.strtab are dead weight on disk.
-strip build/httpd.elf
-HTTPD_ENTRY=$(readelf -h build/httpd.elf | awk '/Entry point/ {print $NF}')
-if [ "$HTTPD_ENTRY" != "0x2000000" ]; then
-    echo "httpd.elf entry is $HTTPD_ENTRY, expected 0x2000000"
-    exit 1
-fi
-echo "built build/httpd.elf (entry $HTTPD_ENTRY)"
-
-if [ "$1" = "check" ]; then
+if [ "$DO_CHECK" = "check" ]; then
     ./scripts/check.sh
 fi

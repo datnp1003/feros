@@ -1,7 +1,7 @@
 // args.fer — FerOS user program: prints its command-line arguments.
 //
 // Run only through the shell's exec syscall (F6): the kernel writes
-// argc/argv into the argv page at 0x2200000 (USER_ARGV_ADDR) before
+// argc/argv into the argv page at 0x6000000 (USER_ARGV_ADDR) before
 // the program starts. Layout: u64 argc at +0, argc u64 pointers at
 // +8, NUL-terminated strings after the pointer array. The program
 // prints one line: "ARGS <argc>: <arg0> <arg1> ...".
@@ -9,7 +9,7 @@
 
 const SYS_EXIT: usize = 0;
 const SYS_WRITE: usize = 1;
-const ARGV_PAGE: usize = 35651584; // 0x2200000: the F6 argv page
+const ARGV_PAGE: usize = 100663296; // 0x6000000: the F6 argv page
 
 fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
     let mut ret: i64 = 0;

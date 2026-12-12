@@ -32,7 +32,7 @@
 #     "httpd started", "HTTPD config port=80 root=/www" and
 #     "HTTPD listening on 10.0.2.15:80 root=/www" (the F8 web
 #     server is up before the shell prompt), and the page-fault
-#     handler line "PAGE FAULT addr=0x0000000050000000 err=0",
+#     handler line "PAGE FAULT addr=0x0000000500000000 err=0",
 #     then exits 0x21 (33) via the isa-debug-exit device (the test
 #     harness exit; see kernel/main.fer test_exit). The kernel
 #     boots into the shell after the self-tests, so this gate
@@ -172,7 +172,7 @@ case "$OUT" in
     *) echo "FAIL measured f2 ticks line missing"; exit 1 ;;
 esac
 case "$OUT" in
-    *"PAGE FAULT addr=0x0000000050000000 err=0"*)
+    *"PAGE FAULT addr=0x0000000500000000 err=0"*)
         echo "ok   page-fault handler fired with the expected address" ;;
     *) echo "FAIL page-fault handler line missing or wrong address"; exit 1 ;;
 esac

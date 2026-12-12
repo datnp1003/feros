@@ -203,7 +203,7 @@ def main():
                  "HELLO FROM DISK",
                  "PERSIST CREATED",
                  "FerOS shell halted.",
-                 "PAGE FAULT addr=0x0000000050000000 err=0"):
+                 "PAGE FAULT addr=0x0000000500000000 err=0"):
         check(f"transcript has {line!r}", line in out)
     if FAILS:
         print(f"FAILED: {len(FAILS)} check(s): {', '.join(FAILS)}")

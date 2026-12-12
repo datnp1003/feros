@@ -1,0 +1,60 @@
+# FerOS Server edition declaration (FEROS.md §17, Phase B).
+# One source tree; an edition is just this declaration. The build
+# (./scripts/build.sh server, the default) validates every name against the
+# registry in tools/edition.py — unknown names are a build error —
+# generates the kernel config constants from it, builds only the
+# declared user packages, and assembles kernel ELF + FerFS disk + ISO.
+# See PHASE-B.md for the format and the registry.
+
+[edition]
+name = "server"
+description = "FerOS Server: kernel + shell + networking + web server, no GUI"
+
+[kernel]
+# Required modules (serial, timer, keyboard, virtio-blk, ferfs, vfs)
+# must be listed; optional modules (virtio-net, networking) may be
+# omitted to build a kernel that does not initialise them.
+modules = [
+    "serial",
+    "timer",
+    "keyboard",
+    "virtio-blk",
+    "ferfs",
+    "vfs",
+    "virtio-net",
+    "networking",
+]
+
+[packages]
+# User-space packages installed into the FerFS image. "shell" is the
+# kernel-embedded init shell (no disk file); the rest are /bin
+# programs built from user/*.fer. "httpd" also installs
+# /etc/httpd.conf, /www/* and /www2/*.
+include = [
+    "shell",
+    "hello",
+    "args",
+    "nettest",
+    "dnstest",
+    "netlisten",
+    "httpd",
+    "sh",
+    "login",
+    "useradd",
+    "passwd",
+    "ferra-pkg",
+    "fw",
+    "cron",
+    "dhcp",
+    "resolve",
+    "v6test",
+    "httpsd",
+    "sshd",
+    "fail2ban",
+    "cryptotest",
+]
+
+[services]
+# Start /bin/httpd at boot (before the shell). Requires the httpd
+# package and the networking module.
+httpd_autostart = true

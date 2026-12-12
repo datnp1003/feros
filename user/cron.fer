@@ -1,0 +1,632 @@
+// cron.fer — FerOS user program (Phase C).
+//
+// ---- shared FerOS user-space prelude (Phase C) ----
+// Syscalls: int 128, number in rax, args rdi/rsi/rdx, result rax.
+// Buffers are packed byte buffers addressed by usize (Ferra
+// [u8; N] elements are 8-byte slots, so programs poke/peek).
+
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_READ: usize = 2;
+const SYS_SPAWN: usize = 3;
+const SYS_YIELD: usize = 4;
+const SYS_SLEEP: usize = 5;
+const SYS_OPEN: usize = 8;
+const SYS_CLOSE: usize = 9;
+const SYS_MKDIR: usize = 10;
+const SYS_LIST: usize = 11;
+const SYS_EXEC: usize = 12;
+const SYS_WAIT: usize = 13;
+const SYS_TICKS: usize = 21;
+const SYS_GETUID: usize = 22;
+const SYS_SETUID: usize = 23;
+const SYS_CHMOD: usize = 24;
+const SYS_CHOWN: usize = 25;
+const SYS_UNLINK: usize = 26;
+const SYS_AUTH: usize = 27;
+const SYS_SETPASS: usize = 28;
+const SYS_FW_RELOAD: usize = 29;
+const SYS_TIME: usize = 30;
+const SYS_HALT: usize = 31;
+const SYS_EXEC_AS: usize = 32;
+const SYS_STAT: usize = 34;
+
+const OPEN_READ: usize = 0;
+const OPEN_WRITE: usize = 1;
+const OPEN_RDWR: usize = 2;
+const OPEN_CREAT: usize = 64;
+const OPEN_TRUNC: usize = 512;
+const OPEN_APPEND: usize = 1024;
+
+const ARGV_PAGE: usize = 100663296; // 0x6000000
+
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+fn poke(p: usize, i: usize, v: u8) {
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn peek(p: usize, i: usize) -> u8 {
+    unsafe { (p as *const u8).offset(i as isize).read() }
+}
+
+fn read_u64(p: usize) -> u64 {
+    unsafe { (p as *const u64).read() }
+}
+
+fn write_u64(p: usize, v: u64) {
+    unsafe {
+        (p as *mut u64).write(v);
+    }
+}
+
+// Scratch buffer (8 KiB on main's stack); its address is kept
+// in a spare argv-page slot so prelude helpers can find it.
+// main must call init_scratch() first.
+fn init_scratch(p: usize) {
+    write_u64(ARGV_PAGE + 2048, p as u64);
+}
+
+fn scratch() -> usize {
+    read_u64(ARGV_PAGE + 2048) as usize
+}
+
+fn print_buf(p: usize, len: usize) {
+    let mut done: usize = 0;
+    while done < len {
+        let n = sys_call(SYS_WRITE, 1, p + done, len - done);
+        if n <= 0 {
+            break;
+        }
+        done += n as usize;
+    }
+}
+
+fn print_str(s: &str) {
+    let buf = scratch() + 6144;
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        poke(buf, i, s[i] as u8);
+        i += 1;
+    }
+    print_buf(buf, i);
+}
+
+fn print_num(n: usize) {
+    let buf = scratch() + 6400;
+    if n == 0 {
+        poke(buf, 0, 48u8);
+        print_buf(buf, 1);
+        return;
+    }
+    let mut digits: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let dp: usize = unsafe { (&raw const digits[0]) as usize };
+    let mut len: usize = 0;
+    let mut v = n;
+    while v > 0 {
+        poke(dp, len, (48usize + (v % 10)) as u8);
+        v = v / 10;
+        len += 1;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        poke(buf, i, peek(dp, len - 1 - i));
+        i += 1;
+    }
+    print_buf(buf, len);
+}
+
+fn print_i64(n: i64) {
+    if n < 0 {
+        print_str("-");
+        print_num((0i64 - n) as usize);
+    } else {
+        print_num(n as usize);
+    }
+}
+
+fn buf_len(p: usize) -> usize {
+    let mut n: usize = 0;
+    while peek(p, n) != 0u8 {
+        n += 1;
+    }
+    n
+}
+
+// Copy str into buf at off, NUL-terminate, return new offset.
+fn buf_put_str(p: usize, off: usize, s: &str) -> usize {
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        poke(p, off + i, s[i] as u8);
+        i += 1;
+    }
+    poke(p, off + i, 0u8);
+    off + i
+}
+
+fn buf_put_buf(p: usize, off: usize, src: usize, len: usize) -> usize {
+    let mut i: usize = 0;
+    while i < len {
+        poke(p, off + i, peek(src, i));
+        i += 1;
+    }
+    poke(p, off + i, 0u8);
+    off + i
+}
+
+fn buf_eq_str(p: usize, len: usize, s: &str) -> bool {
+    if len != s.len() as usize {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        if peek(p, i) != s[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_num(p: usize, len: usize) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < len {
+        let b = peek(p, i);
+        if b < 48u8 || b > 57u8 {
+            break;
+        }
+        n = n * 10 + (b - 48u8) as usize;
+        i += 1;
+    }
+    n
+}
+
+fn argc() -> usize {
+    let n = read_u64(ARGV_PAGE) as usize;
+    if n > 16 {
+        return 16;
+    }
+    n
+}
+
+fn argv_ptr(i: usize) -> usize {
+    read_u64(ARGV_PAGE + 8 + i * 8) as usize
+}
+
+// Read a line from the console into buf (NUL-terminated),
+// echoing when `echo` is true. Returns length without newline.
+fn read_line(buf: usize, max: usize, echo: bool) -> usize {
+    let mut len: usize = 0;
+    loop {
+        let mut ch: [u64; 1] = [0u64];
+        let cp: usize = unsafe { (&raw const ch[0]) as usize };
+        let n = sys_call(SYS_READ, 0, cp, 1);
+        if n <= 0 {
+            sys_call(SYS_SLEEP, 10, 0, 0);
+            continue;
+        }
+        let b = peek(cp, 0);
+        if b == 10u8 || b == 13u8 {
+            if echo {
+                print_str("\r\n");
+            }
+            poke(buf, len, 0u8);
+            return len;
+        }
+        if b == 8u8 || b == 127u8 {
+            if len > 0 {
+                len -= 1;
+                if echo {
+                    let bs = scratch() + 6912; poke(bs, 0, 8u8); poke(bs, 1, 32u8); poke(bs, 2, 8u8); print_buf(bs, 3);
+                }
+            }
+            continue;
+        }
+        if len + 1 < max {
+            poke(buf, len, b);
+            len += 1;
+            if echo {
+                print_buf(cp, 1);
+            }
+        }
+    }
+}
+
+// Open path (packed, NUL-terminated) — returns fd or errno.
+fn open_path(path: usize, flags: usize) -> i64 {
+    // VFS lock contention returns EAGAIN; retry briefly.
+    let mut tries: usize = 0;
+    loop {
+        let r = sys_call(SYS_OPEN, path, flags, 0);
+        if r != -11 || tries > 200 {
+            return r;
+        }
+        tries += 1;
+        sys_call(SYS_SLEEP, 10, 0, 0);
+    }
+}
+
+fn open_str(path: &str, flags: usize) -> i64 {
+    let buf = scratch() + 6656;
+    let _n = buf_put_str(buf, 0, path);
+    open_path(buf, flags)
+}
+
+// Read whole file into buf; returns length or negative errno.
+fn read_file(path: &str, buf: usize, max: usize) -> i64 {
+    let fd = open_str(path, OPEN_READ);
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    loop {
+        if done >= max {
+            break;
+        }
+        let n = sys_call(SYS_READ, fd as usize, buf + done, max - done);
+        if n < 0 {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return n;
+        }
+        if n == 0 {
+            break;
+        }
+        done += n as usize;
+    }
+    let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+    done as i64
+}
+
+// Write whole file (truncate/create). mode applies on create.
+fn write_file(path: &str, buf: usize, len: usize, mode: usize) -> i64 {
+    let pbuf = scratch() + 6656;
+    let _n = buf_put_str(pbuf, 0, path);
+    let fd = sys_call(
+        SYS_OPEN,
+        pbuf,
+        OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC,
+        mode,
+    );
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    while done < len {
+        let n = sys_call(SYS_WRITE, fd as usize, buf + done, len - done);
+        if n <= 0 {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return n;
+        }
+        done += n as usize;
+    }
+    sys_call(SYS_CLOSE, fd as usize, 0, 0)
+}
+
+fn my_uid() -> usize {
+    let r = sys_call(SYS_GETUID, 0, 0, 0);
+    (r as usize) & 4294967295
+}
+
+fn my_gid() -> usize {
+    let r = sys_call(SYS_GETUID, 0, 0, 0);
+    (r as usize) >> 32
+}
+
+fn exit(code: usize) {
+    sys_call(SYS_EXIT, code, 0, 0);
+    loop {
+        sys_call(SYS_SLEEP, 1000, 0, 0);
+    }
+}
+
+// ---- /bin/cron: cron daemon (Phase C) ----
+// Reads /etc/crontab: "minute hour dom month dow user command..."
+// Fields support *, lists (1,15,30) and ranges (9-17), and
+// combinations (1,10-12). Runs as a supervised service (root),
+// executes jobs as the named user via SYS_EXEC_AS, logs each
+// run to stdout (the service log). Clock: SYS_TIME (CMOS RTC
+// at boot + ticks; no NTP yet — see PHASE-C.md). Checks every
+// 5 seconds; a job fires once per matching minute.
+
+fn field_match(field: usize, flen: usize, value: usize) -> bool {
+    // Split by commas; each part is *, N, or N-M.
+    let mut pos: usize = 0;
+    while pos < flen {
+        let mut end = pos;
+        while end < flen && peek(field, end) != 44u8 {
+            end += 1;
+        }
+        if end - pos == 1 && peek(field, pos) == 42u8 {
+            return true;
+        }
+        let mut dash: usize = 0;
+        let mut has_dash = false;
+        let mut i = pos;
+        while i < end {
+            if peek(field, i) == 45u8 {
+                dash = i;
+                has_dash = true;
+            }
+            i += 1;
+        }
+        if has_dash {
+            let lo = parse_num(field + pos, dash - pos);
+            let hi = parse_num(field + dash + 1, end - dash - 1);
+            if value >= lo && value <= hi {
+                return true;
+            }
+        } else if parse_num(field + pos, end - pos) == value {
+            return true;
+        }
+        pos = end + 1;
+    }
+    false
+}
+
+// Days since epoch -> (year, month, day, dow). dow: 0=Sunday.
+fn civil(days: usize, out: usize) {
+    // 1970-01-01 was a Thursday (dow 4).
+    write_u64(out + 24, ((days + 4) % 7) as u64);
+    let mut y: usize = 1970;
+    let mut d = days;
+    loop {
+        let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+        let ydays: usize = if leap { 366 } else { 365 };
+        if d < ydays {
+            break;
+        }
+        d -= ydays;
+        y += 1;
+    }
+    let mdays: [usize; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut m: usize = 1;
+    loop {
+        let mut md = mdays[m - 1];
+        if m == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
+            md += 1;
+        }
+        if d < md {
+            break;
+        }
+        d -= md;
+        m += 1;
+    }
+    write_u64(out, y as u64);
+    write_u64(out + 8, m as u64);
+    write_u64(out + 16, (d + 1) as u64);
+}
+
+fn lookup_uid(name: usize, nlen: usize) -> i64 {
+    if buf_eq_str(name, nlen, "root") {
+        return 0;
+    }
+    if buf_eq_str(name, nlen, "www") {
+        return (80usize | (80usize * 65536)) as i64;
+    }
+    let buf = scratch() + 4096;
+    let blen = read_file("/etc/passwd", buf, 3000);
+    if blen <= 0 {
+        return -1;
+    }
+    let total = blen as usize;
+    let mut pos: usize = 0;
+    while pos < total {
+        let mut eol = pos;
+        while eol < total && peek(buf, eol) != 10u8 {
+            eol += 1;
+        }
+        let mut colon = pos;
+        while colon < eol && peek(buf, colon) != 58u8 {
+            colon += 1;
+        }
+        if colon - pos == nlen {
+            let mut same = true;
+            let mut q: usize = 0;
+            while q < nlen {
+                if peek(buf, pos + q) != peek(name, q) {
+                    same = false;
+                }
+                q += 1;
+            }
+            if same {
+                let mut colons: usize = 0;
+                let mut uid: usize = 0;
+                let mut gid: usize = 0;
+                let mut i = pos;
+                while i < eol {
+                    let b = peek(buf, i);
+                    if b == 58u8 {
+                        colons += 1;
+                    } else if b >= 48u8 && b <= 57u8 {
+                        if colons == 2 {
+                            uid = uid * 10 + (b - 48u8) as usize;
+                        } else if colons == 3 {
+                            gid = gid * 10 + (b - 48u8) as usize;
+                        }
+                    }
+                    i += 1;
+                }
+                return (uid | (gid * 65536)) as i64;
+            }
+        }
+        pos = eol + 1;
+    }
+    return -1;
+}
+
+fn run_job(user: usize, ulen: usize, cmd: usize, clen: usize) {
+    let ug = lookup_uid(user, ulen);
+    if ug < 0 {
+        print_str("cron: unknown user ");
+        print_buf(user, ulen);
+        print_str("\r\n");
+        return;
+    }
+    let uid = (ug as usize) & 65535;
+    let gid = (ug as usize) >> 16;
+    // Tokenize command into argv (up to 8), path = /bin/<first>
+    // unless it contains '/'.
+    let line = scratch() + 2048;
+    let _n = buf_put_buf(line, 0, cmd, clen);
+    let mut starts: [usize; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut lens: [usize; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut ntok: usize = 0;
+    let mut i: usize = 0;
+    while i < clen && ntok < 8 {
+        while i < clen && peek(line, i) == 32u8 {
+            i += 1;
+        }
+        if i >= clen {
+            break;
+        }
+        starts[ntok] = i;
+        while i < clen && peek(line, i) != 32u8 {
+            i += 1;
+        }
+        lens[ntok] = i - starts[ntok];
+        poke(line, i, 0u8);
+        i += 1;
+        ntok += 1;
+    }
+    if ntok == 0 {
+        return;
+    }
+    print_str("cron: run ");
+    print_buf(cmd, clen);
+    print_str(" as ");
+    print_buf(user, ulen);
+    print_str(" uid=");
+    print_num(uid);
+    print_str("\r\n");
+    let path = scratch() + 3072;
+    let mut has_slash = false;
+    let mut q: usize = 0;
+    while q < lens[0] {
+        if peek(line, starts[0] + q) == 47u8 {
+            has_slash = true;
+        }
+        q += 1;
+    }
+    let mut poff: usize = 0;
+    if !has_slash {
+        poff = buf_put_str(path, 0, "/bin/");
+    }
+    let _e = buf_put_buf(path, poff, line + starts[0], lens[0]);
+    let argv = scratch() + 3328;
+    let mut t: usize = 0;
+    while t < ntok {
+        write_u64(argv + t * 8, (line + starts[t]) as u64);
+        t += 1;
+    }
+    let packed = ntok | (uid * 256) | (gid * 16777216);
+    let id = sys_call(SYS_EXEC_AS, path, argv, packed);
+    if id < 0 {
+        print_str("cron: exec failed\r\n");
+        return;
+    }
+    let code = sys_call(SYS_WAIT, id as usize, 0, 0);
+    print_str("cron: done code=");
+    print_i64(code);
+    print_str("\r\n");
+}
+
+fn check_crontab(minute: usize, hour: usize, dom: usize, month: usize, dow: usize) {
+    let buf = scratch();
+    let blen = read_file("/etc/crontab", buf, 3000);
+    if blen <= 0 {
+        return;
+    }
+    let total = blen as usize;
+    let mut pos: usize = 0;
+    while pos < total {
+        let mut eol = pos;
+        while eol < total && peek(buf, eol) != 10u8 {
+            eol += 1;
+        }
+        if eol > pos && peek(buf, pos) != 35u8 {
+            // Tokenize first 6 fields; rest is command.
+            let mut starts: [usize; 6] = [0, 0, 0, 0, 0, 0];
+            let mut lens: [usize; 6] = [0, 0, 0, 0, 0, 0];
+            let mut ntok: usize = 0;
+            let mut i = pos;
+            while i < eol && ntok < 6 {
+                while i < eol && peek(buf, i) == 32u8 {
+                    i += 1;
+                }
+                if i >= eol {
+                    break;
+                }
+                starts[ntok] = i;
+                while i < eol && peek(buf, i) != 32u8 {
+                    i += 1;
+                }
+                lens[ntok] = i - starts[ntok];
+                ntok += 1;
+            }
+            if ntok == 6 {
+                let mut cmd_off = starts[5] + lens[5];
+                while cmd_off < eol && peek(buf, cmd_off) == 32u8 {
+                    cmd_off += 1;
+                }
+                if field_match(buf + starts[0], lens[0], minute)
+                    && field_match(buf + starts[1], lens[1], hour)
+                    && field_match(buf + starts[2], lens[2], dom)
+                    && field_match(buf + starts[3], lens[3], month)
+                    && field_match(buf + starts[4], lens[4], dow)
+                {
+                    run_job(
+                        buf + starts[5],
+                        lens[5],
+                        buf + cmd_off,
+                        eol - cmd_off,
+                    );
+                }
+            }
+        }
+        pos = eol + 1;
+    }
+}
+
+fn run() {
+    print_str("cron started\r\n");
+    let mut last_minute: i64 = -1;
+    loop {
+        let now = sys_call(SYS_TIME, 0, 0, 0);
+        let minute_of_day = (now / 60) % 1440;
+        let epoch_minute = now / 60;
+        if epoch_minute != last_minute {
+            last_minute = epoch_minute;
+            let days = (now / 86400) as usize;
+            let mut out: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+            let op: usize = unsafe { (&raw const out[3]) as usize };
+            civil(days, op);
+            let month = read_u64(op + 8) as usize;
+            let dom = read_u64(op + 16) as usize;
+            let dow = read_u64(op + 24) as usize;
+            check_crontab(
+                (minute_of_day % 60) as usize,
+                (minute_of_day / 60) as usize,
+                dom,
+                month,
+                dow,
+            );
+        }
+        sys_call(SYS_SLEEP, 5000, 0, 0);
+    }
+}
+
+fn main() {
+    let mut buf: [u64; 1024];
+    let bp: usize = unsafe { (&raw const buf[1023]) as usize };
+    init_scratch(bp);
+    run();
+}

@@ -36,7 +36,7 @@ Checks (no execution, no QEMU — the V3.1.md §9.2 structural gate):
      VFS open/read/write/mkdir/list, file syscalls, the new
      ring-3 file program), and the hello program image
      (build/hello.elf: single PT_LOAD at 0x2000000).
-Usage: ./scripts/check.sh   (from the repo root; build first with ./scripts/build.sh)
+Usage: ./scripts/check.sh   (build first with ./scripts/build.sh)
 Exit code 0 = all checks pass.
 """
 import os
@@ -46,7 +46,6 @@ import subprocess
 import sys
 
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-
 ELF = "build/feros.elf"
 
 
@@ -310,6 +309,15 @@ def main():
         hsize = os.path.getsize("build/httpd.elf")
         check("httpd.elf fits FerFS max file size (136192 bytes)",
               hsize <= 136192, f"{hsize} bytes")
+
+    # 15. Phase E: modern virtio transport + virtio-gpu driver.
+    for s in ("virtio_modern_find", "virtio_caps",
+              "gpu_init", "gpu_cmd", "gpu_flush_rect", "kern_gpu",
+              "input_init", "input_is_tablet", "kern_input",
+              "kern_shm", "shm_create_main", "pe_cleanup_task",
+              "kern_pipe", "pipe_init", "kern_kill"):
+        check(f"symbol {s} present", s in syms,
+              f"0x{syms[s]:x}" if s in syms else "missing")
 
     print()
     if fails:

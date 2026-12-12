@@ -4,7 +4,7 @@ A server-first operating system written in [Ferra](https://github.com/datnp1003/
 
 ## Status
 
-Design + F0 + F1 + F2 + F3 + F4 + F5 + F6 + F7 + F8 done. The full design lives in [FEROS.md](docs/FEROS.md) — 10 module groups
+Design + F0 + F1 + F2 + F3 + F4 + F5 + F6 + F7 + F8 + Phase A hardening + Phase B editions build + Phase C server completeness + Phase D server completeness part 2 + Phase E Desktop unblock done (see [PHASE-D.md](docs/phases/PHASE-D.md) / [PHASE-E.md](docs/phases/PHASE-E.md) for honest subsets). The full design lives in [FEROS.md](docs/FEROS.md) — 10 module groups
 (M1–M10) across 4 layers, a module dependency/impact map, and a phased roadmap
 (F0–F8, then user management, UI, and GPU after F8).
 
@@ -47,13 +47,126 @@ Details, decisions, Ferra 3.1.0 quirks found, and measured gates:
 
 **F8 (2026-12-10): web server (M7 + M9).** A complete web server running ON FerOS — `/bin/httpd`, a ring-3 program started at boot before the shell, serving on 10.0.2.15 with QEMU host forwarding so the host can curl it. Static files from the F5 filesystem with MIME types (`.html`, `.css`, `.js`, `.json`, `.txt`, `.png`), routing with path parameters (`/api/echo/{name}`), JSON request/response (`POST /api/echo` echoes the `"name"` from the request body), thread-per-connection on the F2 scheduler, request logging with millisecond timing, and a config file `/etc/httpd.conf` (`port`, `root`; defaults 80, `/www`). Sockets raised 4 → 8 (1 listen + 7 children), one new syscall 21 `ticks`, a kernel task auto-reaper so finished handler threads do not leak task slots, and an 8-page kernel-provided shared region for httpd's state (Ferra has no `static`). Verified from the host with curl: `GET /` 200, `/api/hello` 200 valid JSON, five static files 200 with correct `Content-Type` (`/logo.png` byte-identical, 7,028 bytes over the multi-chunk send path), 404 for a missing path, 4 simultaneous requests all 200, the request log in the transcript, and the config honoured on both axes (port 8081 + root `/www2` in a second boot). TLS, reverse proxy, load balancing, HTTP/2, and caching are explicitly out of scope. 3/3 F8 tests pass; F1 14/14, F2 6/6, F3 7/7, F4 10/10, F5 12/12, F6 3/3, and F7 5/5 re-run with no regression; VGA row 8 `F8 PASS`; boot to `HTTPD listening` 7.2–7.4 s wall-clock, request latency 0.37–0.72 s (1.20 s for the 7 KiB PNG) on this TCG host. Details, decisions, the routing/MIME/config tables, the bugs found while building it, and measured gates: [F8.md](docs/phases/F8.md).
 
-FerOS needs Ferra v3.1 (freestanding mode, raw pointers, inline asm,
-`volatile`) — released as Ferra 3.1.0.
+**Phase A (2026-12-11): hardening.** The F8 concurrent-request
+drops are fixed — root cause was virtio-net RX: 8 RX buffers
+re-armed without ever kicking the RX queue, so one 4-connection
+burst filled every buffer, QEMU stopped delivering frames, and
+RX wedged permanently (round 0: 3/4, later rounds 0/4). Fixes:
+RX queue kick, RX buffers 8 → 32, SYN_RCVD payload fall-through,
+in-sequence FIN check, `sock_close` keeps the slot in
+`TCP_FIN_WAIT` until FIN+data are ACKed, SYN_RCVD timeout, an
+httpd slot-buffer off-by-one, and httpd accept retry. Gate:
+5/5 consecutive runs of 5 rounds × 4 simultaneous requests,
+100/100 HTTP 200. RAM above 1 GiB is mapped (4 KiB pages below
+1 GiB, 2 MiB large pages above, cap 16 GiB; verified at `-m 2G`
+and `-m 4G`, 262,109 / 786,397 free pages above 1 GiB). A
+GRUB/ISO boot path is tested in QEMU (`scripts/make-iso.sh` →
+`build/feros.iso`, BIOS El Torito + Multiboot2; same F1–F8
+self-test counts, httpd curl, exit 33 from `-cdrom`; UEFI and
+real hardware are not done yet). The Ferra pin moved
+3.1.0 → 4.5.0 after build/boot gates passed on the 4.5.0 image.
+Details, root-cause evidence, and measured gates:
+[PHASE-A.md](docs/phases/PHASE-A.md).
 
-## Build and boot (F8)
+**Phase B (2026-12-11): editions build (§17).** One source tree,
+each edition a declaration: `editions/server.toml` and
+`editions/desktop.toml` list kernel modules + user-space
+packages, validated against a registry in `tools/edition.py`
+(unknown names are build errors). `./scripts/build.sh` (Server, default)
+and `./scripts/build.sh desktop` generate the kernel config constants
+(`EDITION_NAME`/`EDITION_NET`/`EDITION_HTTPD_AUTOSTART`) from the
+declaration, build only the declared packages, and assemble
+kernel ELF + FerFS disk (with `/etc/edition` manifest) + GRUB ISO
+per edition. Toggle proof in QEMU: `httpd_autostart = false` and
+a no-networking variant both boot with httpd/net genuinely not
+running and the shell intact. (At Phase B time Desktop was
+honestly Server + stub manifest with the GUI components
+`planned`/`MISSING`; Phase E below made them real.) Gates:
+Phase B gate all PASS (server
+15/15, toggle 14/14+14/14, unknown 3/3, desktop 15/15),
+scripts/check.sh 154/154, tests/qemu/boot.sh, tests/qemu/f8.sh and Phase A conc
+(20/20 HTTP 200) re-run green. Details: [PHASE-B.md](docs/phases/PHASE-B.md).
+
+**Phase C (2026-12-11): server completeness part 1.** Per-process
+address spaces (CR3 switch per task) as the foundation, then:
+daemon supervision from `/etc/services/*.svc` (restart policies
+always/on-failure/never, backoff capped at 8 s, logs in
+`/var/log`; httpd runs as user `www`, uid 80, and the Phase B
+`httpd_autostart` toggle still works); user management
+(uid/gid per process, `/etc/passwd` + `/etc/shadow`, login
+prompt when users exist, embedded root shell as the documented
+recovery path, per-file owner/group/mode enforced in the VFS;
+passwords use `feros1` salted iterated SHA-256, 20,000
+iterations — explicitly **not Argon2id yet**); `ferra-pkg`
+install/upgrade/remove/list from local `.ferpkg` bundles with
+checksums and an installed database, plus A/B kernel slots
+with activation, failure counting, and fallback bookkeeping
+(boot-time slot selection still needs a bootloader — the gate's
+host script plays that role); a default-deny firewall
+(`/etc/firewall`, `/bin/fw`, reload without reboot); and a cron
+daemon (`/etc/crontab`, jobs run as the named user, CMOS RTC
+clock, no NTP yet). Gates: services 12/12, users 20/20, pkg
+14/14, firewall 10/10, cron 7/7, A/B 19/19; scripts/check.sh 154/154,
+tests/qemu/boot.sh, tests/qemu/f8.sh, Phase A conc (20/20), and
+Phase B all re-run green. Details and honest limits:
+[PHASE-C.md](docs/phases/PHASE-C.md).
+
+**Phase D (2026-12-11): server completeness part 2.** DHCP
+client (lease applied, static fallback; slirp DHCP works,
+gate 14/14), DNS resolver with TTL cache (peer gate 10/10;
+slirp DNS still blocked by the F7 guest-UDP drop), IPv6
+link-local + ::1 with ICMPv6/ND and UDP/TCP (peer gate
+11/11), freestanding crypto extracted from Ferra
+`packages/crypto` (vectors + 200,000-byte FerFS chained-
+indirect file, gate 13/13), HTTPS via `/bin/httpsd` (TLS 1.3
+X25519 + ChaCha20-Poly1305, self-signed P-256 cert stored on
+disk, curl/openssl gate 12/12), SSH server subset
+(curve25519 + ECDSA host key + aes128-ctr + hmac-sha2-256, password auth,
+built-in shell), ACME HTTP-01 challenge responder only
+(full client blocked, documented), and a fail2ban equivalent
+(auth-log watcher + kernel ban list + `fw bans|ban|unban`).
+Details, environment limits, and honest subsets:
+[PHASE-D.md](docs/phases/PHASE-D.md).
+
+**Phase E (2026-12-12): Desktop unblock.** Modern-virtio
+transport in the kernel; virtio-gpu framebuffer driver (fixed
+1024×768, SYS_GPU claim/map/flush, kernel boot pattern);
+virtio-input tablet + PS/2 keyboard reroute (SYS_INPUT);
+shared-memory (SYS_SHM, uid permissions) and named-pipe
+(SYS_PIPE) syscalls plus SYS_KILL; a ring-3 display
+server/compositor (supervised service, V4.3 §1 protocol over
+the named pipe `display`, Welcome carries a trailing shm id,
+one window per client, focus border + software cursor); the
+desktop shell client is the Ferra ui-demo widget tree rendered
+with the vendored `packages/ui` toolkit, plus a second
+gui-apps client window. The Desktop edition is real: full
+Server set + GUI packages, nothing MISSING, boots to a
+graphical desktop with virtio-gpu/tablet and to the shell
+without them. Gates: gpu 13/13, input 10/10, shm 8/8, pipe
+8/8, desktop 19/19 (screendump probes, QMP clicks routed to
+both clients, display-server kill → supervisor restart),
+edition 12/12. Honest limits: no 3D acceleration/CUDA, fixed
+resolution, CPU full-screen compositing (slow under TCG),
+theme files/PNG icons not shipped, an intermittent
+exec-entry fault not yet root-caused. Details:
+[PHASE-E.md](docs/phases/PHASE-E.md).
+
+FerOS needs Ferra freestanding mode (raw pointers, inline asm,
+`volatile`, from Ferra v3.1); it is built with the Ferra 4.5.0
+binary since Phase A.
+
+## Build and boot (Phase B editions; Phase A gates below)
 
 ```sh
-./scripts/build.sh check   # Ferra 3.1.0 -> build/feros.elf + user programs, structural checks
+./scripts/build.sh           # Server edition from editions/server.toml ->
+                     # build/feros-server.{elf,img,iso} + legacy paths
+./scripts/build.sh desktop   # Desktop edition -> build/desktop/feros-desktop.{elf,img,iso}
+                     # (Server + virtio-gpu/display-server/desktop/gui-apps)
+./scripts/build.sh check     # Server edition + structural checks (169 checks)
+./tests/qemu/phaseb.sh  # Phase B gates: server|toggle|unknown|desktop
+./tests/qemu/phasec.sh all  # Phase C gates: services|users|pkg|firewall|cron|ab
+./tests/qemu/phased.sh all  # Phase D gates: dhcp|dns|ipv6|crypto|https|ssh|fail2ban|acme
+./tests/qemu/phasee.sh all  # Phase E gates: gpu|input|shm|pipe|desktop|edition
 ./tests/qemu/boot.sh     # needs qemu-system-x86_64 + python3: serial self-test + VGA gates
 ./tests/qemu/f4.sh  # needs qemu-system-x86_64 + python3: virtio-blk drive
                    # + monitor sendkey (the live keyboard test)
@@ -67,24 +180,40 @@ FerOS needs Ferra v3.1 (freestanding mode, raw pointers, inline asm,
 ./tests/qemu/f8.sh  # needs qemu-system-x86_64 + python3 + curl: the web
                    # server gates — curl via slirp hostfwd (default
                    # config, then port 8081 + root /www2)
+./tests/qemu/phasea.sh conc  # Phase A: 5 rounds x 4 simultaneous curls
+./tests/qemu/phasea.sh ram   # Phase A: boot -m 2G and -m 4G, RAM report
+./scripts/make-iso.sh      # needs grub-mkrescue + xorriso: build/feros.iso
+./tests/qemu/phasea.sh iso   # Phase A: GRUB ISO boot from -cdrom
+./tests/qemu/phasea.sh       # all Phase A gates, sequentially
 ```
 
-Requires GNU `as`/`ld` and the Ferra 3.1.0 binary (default
-`$HOME/workspace/work/ferra-lang/release/ferra-3.1.0-linux-x86_64`;
+Requires GNU `as`/`ld` and the Ferra 4.5.0 binary (default
+`$HOME/workspace/work/ferra-lang/release/ferra-4.5.0-linux-x86_64`;
 override with `FERRA=/path/to/ferra ./scripts/build.sh`).
 QEMU: `apt-get install -y qemu-system-x86`.
+ISO: `apt-get install -y grub-pc-bin grub-common xorriso`.
 
 ## Repository layout
 
 ```
 kernel/        kernel source (main.fer), boot + ISR stubs, linker script
-user/          ring-3 programs (hello, args, nettest, dnstest, netlisten, httpd) + linker scripts
+user/          ring-3 programs + linker scripts (src/ holds the
+               hand-written bodies tools/gen-user.py expands)
 rootfs/        files installed into the disk image: etc/httpd.conf, www/, www2/
-scripts/       build.sh (build everything), check.sh (structural ELF checks)
-tests/qemu/    QEMU gate scripts: boot.sh (F1–F8 self-test + VGA), f4.sh … f8.sh
-tests/host/    host-side network peers used by tests/qemu/f7.sh
-tools/         mkferfs.py (disk image builder), gen_shell.py / gen_httpd_strs.py (string tables)
-docs/          FEROS.md (design) and phases/F0–F8.md (per-phase decisions + measured gates)
+editions/      edition declarations (server.toml, desktop.toml)
+boot/          GRUB configuration for the ISO
+scripts/       build.sh (build an edition), check.sh (structural ELF
+               checks), make-iso.sh (GRUB ISO)
+tests/qemu/    QEMU gate scripts: boot.sh (F1-F8 self-test + VGA),
+               f4.sh ... f8.sh, phasea.sh ... phasee.sh, httpd-alt.conf
+tests/host/    host-side peers and QEMU drivers used by the gates
+               (hostecho/hostlisten/hostpeer, phasec/phased/phasee-drive)
+tools/         build-time tools: mkferfs.py / mkferpkg.py (disk image
+               and package builders), edition.py, gen-*.py /
+               gen_*.py (generated sources), prelude.fer, ...
+docs/          FEROS.md (design) and phases/F0-F8.md,
+               phases/PHASE-A.md ... PHASE-E.md (per-phase decisions
+               + measured gates)
 ```
 
 ## Design at a glance
@@ -93,7 +222,7 @@ docs/          FEROS.md (design) and phases/F0–F8.md (per-phase decisions + me
   x86-64 ELF64 only, QEMU + virtio first
 - **4 layers:** applications → system services → kernel → drivers & hardware
 - **Filesystem:** Linux/FHS-like tree (`/bin`, `/etc`, `/tmp` on ramdisk,
-  `/home`, `/dev`); single-user first, user management after F8
+  `/home`, `/dev`, `/var/log`, `/boot`); user management since Phase C (§10)
 - **UI:** user space (ring 3), never in the kernel; Wayland-style merged
   display server + compositor; GPU driver in two steps (framebuffer, then
   2D/3D acceleration via virtio-gpu). CUDA is out of scope.

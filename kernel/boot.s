@@ -62,10 +62,12 @@
 # inside the old table range, and the F0 stub zeroed it before the
 # kernel could read the memory map. One PD maps the first 1 GiB
 # identity-mapped with 2 MiB pages, which covers the kernel image,
-# the VGA buffer (0xB8000) and the page tables themselves. The F1
-# kernel replaces these 2 MiB tables with 4 KiB tables of its own
-# (kernel/main.fer, pt_init) once the page allocator runs; the stub
-# tables only have to survive until then.
+# the VGA buffer (0xB8000) and the page tables themselves. The
+# kernel replaces these tables with its own (kernel/main.fer,
+# pt_init: 4 KiB pages below 1 GiB, 2 MiB large pages above it up
+# to the 16 GiB MAX_MAP cap since Phase A) once the page
+# allocator runs; the stub tables only have to survive until
+# then, so they still map only the first 1 GiB.
 
     .section .text.boot, "ax"
     .code32

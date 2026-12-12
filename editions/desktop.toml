@@ -1,0 +1,59 @@
+# FerOS Desktop edition declaration (FEROS.md §17, Phase B;
+# made real in Phase E — see PHASE-E.md).
+# One source tree; an edition is just this declaration. Desktop is
+# the full Server package set plus the virtio-gpu kernel module
+# and the GUI packages: display-server (supervised compositor
+# service), desktop (shell client, vendored ui toolkit), gui-apps
+# (second client window) and guitest (Phase E gate program).
+# Booting this edition with a virtio-gpu + virtio-tablet device
+# brings up a graphical desktop; without the devices it boots to
+# the shell like Server (the display server idles).
+
+[edition]
+name = "desktop"
+description = "FerOS Desktop: Server plus virtio-gpu, display server and desktop shell"
+
+[kernel]
+modules = [
+    "serial",
+    "timer",
+    "keyboard",
+    "virtio-blk",
+    "ferfs",
+    "vfs",
+    "virtio-net",
+    "networking",
+    "virtio-gpu",
+]
+
+[packages]
+include = [
+    "shell",
+    "hello",
+    "args",
+    "nettest",
+    "dnstest",
+    "netlisten",
+    "httpd",
+    "sh",
+    "login",
+    "useradd",
+    "passwd",
+    "ferra-pkg",
+    "fw",
+    "cron",
+    "dhcp",
+    "resolve",
+    "v6test",
+    "httpsd",
+    "sshd",
+    "fail2ban",
+    "cryptotest",
+    "guitest",
+    "display-server",
+    "desktop",
+    "gui-apps",
+]
+
+[services]
+httpd_autostart = true
