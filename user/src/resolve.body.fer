@@ -1,0 +1,572 @@
+// ---- /bin/resolve: DNS resolver tool (Phase D) ----
+//   resolve <name> [A|AAAA]   look up via /etc/resolv.conf
+//                             nameserver (DHCP or static),
+//                             with a TTL cache in
+//                             /tmp/dns-cache.txt shared across
+//                             invocations.
+//   resolve --flush           clear the cache.
+// This is the user-library resolver: other programs copy this
+// logic (single-file programs, no shared library yet). A and
+// AAAA answers, compression pointers, and CNAME chains (max 3
+// hops) are handled. No DNS-over-TCP, no DNSSEC.
+
+fn dns_put16(p: usize, off: usize, v: usize) {
+    poke(p, off, ((v >> 8) & 255) as u8);
+    poke(p, off + 1, (v & 255) as u8);
+}
+
+fn dns_get16(p: usize, off: usize) -> usize {
+    (peek(p, off) as usize) * 256 + (peek(p, off + 1) as usize)
+}
+
+fn dns_get32(p: usize, off: usize) -> usize {
+    (peek(p, off) as usize) * 16777216
+        + (peek(p, off + 1) as usize) * 65536
+        + (peek(p, off + 2) as usize) * 256
+        + (peek(p, off + 3) as usize)
+}
+
+// Nameserver from /etc/resolv.conf ("nameserver a.b.c.d"),
+// else the kernel config DNS, else 10.0.2.3.
+fn nameserver() -> usize {
+    let buf = scratch() + 4096;
+    let n = read_file("/etc/resolv.conf", buf, 1000);
+    if n > 0 {
+        let len = n as usize;
+        let mut i: usize = 0;
+        while i + 11 < len {
+            if buf_eq_str(buf + i, 10, "nameserver") {
+                let mut j = i + 10;
+                while j < len && (peek(buf, j) == 32u8 || peek(buf, j) == 9u8) {
+                    j += 1;
+                }
+                let start = j;
+                while j < len && peek(buf, j) != 10u8 && peek(buf, j) != 32u8
+                    && peek(buf, j) != 13u8
+                {
+                    j += 1;
+                }
+                let ip = parse_ip(buf + start, j - start);
+                if ip != 0 {
+                    return ip;
+                }
+            }
+            i += 1;
+        }
+    }
+    let cfg = scratch() + 5120;
+    if netcfg_get(cfg) == 0 {
+        let dns = read_u64(cfg + 24) as usize;
+        if dns != 0 {
+            return dns;
+        }
+    }
+    ip4(10, 0, 2, 3)
+}
+
+// Skip a (possibly compressed) name at off; return offset past it.
+fn dns_skip_name(p: usize, len: usize, off: usize) -> usize {
+    let mut o = off;
+    loop {
+        if o >= len {
+            return len;
+        }
+        let b = peek(p, o) as usize;
+        if b == 0 {
+            return o + 1;
+        }
+        if b >= 192 {
+            return o + 2;
+        }
+        o += 1usize + b;
+    }
+}
+
+// Decode a name at off into out (dotted, NUL-terminated),
+// following compression pointers. Returns length.
+fn dns_decode_name(p: usize, len: usize, off: usize, out: usize) -> usize {
+    let mut o = off;
+    let mut w: usize = 0;
+    let mut jumps: usize = 0;
+    loop {
+        if o >= len || jumps > 8 {
+            break;
+        }
+        let b = peek(p, o) as usize;
+        if b == 0 {
+            break;
+        }
+        if b >= 192 {
+            if o + 1 >= len {
+                break;
+            }
+            o = (b - 192) * 256 + (peek(p, o + 1) as usize);
+            jumps += 1;
+            continue;
+        }
+        if w > 0 {
+            poke(out, w, 46u8);
+            w += 1;
+        }
+        let mut k: usize = 0;
+        while k < b && o + 1 + k < len {
+            poke(out, w, peek(p, o + 1 + k));
+            w += 1;
+            k += 1;
+        }
+        o += 1usize + b;
+    }
+    poke(out, w, 0u8);
+    w
+}
+
+fn hex_digit(v: usize) -> u8 {
+    if v < 10 {
+        (48usize + v) as u8
+    } else {
+        (97usize + v - 10) as u8
+    }
+}
+
+// Format 16 bytes at p as IPv6 text into out; return length.
+// Longest zero run of >= 2 groups becomes "::".
+fn format_ipv6(p: usize, out: usize) -> usize {
+    let mut groups: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let gp: usize = unsafe { (&raw const groups[0]) as usize };
+    let mut i: usize = 0;
+    while i < 8 {
+        write_u64(gp + i * 8, dns_get16(p, i * 2) as u64);
+        i += 1;
+    }
+    // find longest zero run
+    let mut best_start: usize = 8;
+    let mut best_len: usize = 0;
+    let mut cur_start: usize = 8;
+    let mut cur_len: usize = 0;
+    i = 0;
+    while i < 8 {
+        if read_u64(gp + i * 8) == 0 {
+            if cur_len == 0 {
+                cur_start = i;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_len = cur_len;
+                best_start = cur_start;
+            }
+        } else {
+            cur_len = 0;
+        }
+        i += 1;
+    }
+    if best_len < 2 {
+        best_start = 8;
+    }
+    let mut w: usize = 0;
+    i = 0;
+    while i < 8 {
+        if i == best_start {
+            poke(out, w, 58u8);
+            poke(out, w + 1, 58u8);
+            w += 2;
+            i += best_len;
+            if i >= 8 {
+                break;
+            }
+            continue;
+        }
+        if w > 0 && peek(out, w - 1) != 58u8 {
+            poke(out, w, 58u8);
+            w += 1;
+        }
+        let v = read_u64(gp + i * 8) as usize;
+        let mut started = false;
+        let mut shift: usize = 12;
+        loop {
+            let d = (v >> shift) & 15;
+            if d != 0 || started || shift == 0 {
+                poke(out, w, hex_digit(d));
+                w += 1;
+                started = true;
+            }
+            if shift == 0 {
+                break;
+            }
+            shift -= 4;
+        }
+        i += 1;
+    }
+    if w == 0 {
+        poke(out, 0, 58u8);
+        poke(out, 1, 58u8);
+        w = 2;
+    }
+    poke(out, w, 0u8);
+    w
+}
+
+// Cache: /tmp/dns-cache.txt lines "name TYPE expiry value".
+// Look up; on hit write value into out, return ttl remaining,
+// else return 0. Expired entries are pruned on write.
+fn cache_lookup(name: usize, nlen: usize, qtype: usize, out: usize) -> usize {
+    let buf = scratch() + 6144;
+    // scratch+6144 is print_str's buffer; use a dedicated area
+    let cbuf = scratch() + 2048;
+    let _u = buf;
+    let n = read_file("/tmp/dns-cache.txt", cbuf, 1400);
+    if n <= 0 {
+        return 0;
+    }
+    let len = n as usize;
+    let now = time_now();
+    let mut i: usize = 0;
+    while i < len {
+        // parse one line into fields at scratch+3072 (4 ptrs in words)
+        let line_start = i;
+        while i < len && peek(cbuf, i) != 10u8 {
+            i += 1;
+        }
+        let line_len = i - line_start;
+        i += 1;
+        // split by spaces
+        let fields = scratch() + 3072;
+        let mut nf: usize = 0;
+        let mut j: usize = 0;
+        let mut fstart: usize = 0;
+        while j <= line_len && nf < 4 {
+            if j == line_len || peek(cbuf, line_start + j) == 32u8 {
+                write_u64(fields + nf * 16, (line_start + fstart) as u64);
+                write_u64(fields + nf * 16 + 8, (j - fstart) as u64);
+                nf += 1;
+                fstart = j + 1;
+            }
+            j += 1;
+        }
+        if nf != 4 {
+            continue;
+        }
+        let fname = read_u64(fields) as usize;
+        let fnlen = read_u64(fields + 8) as usize;
+        if fnlen != nlen {
+            continue;
+        }
+        let mut same = true;
+        let mut k: usize = 0;
+        while k < nlen {
+            if peek(cbuf, fname + k) != peek(name, k) {
+                same = false;
+            }
+            k += 1;
+        }
+        if !same {
+            continue;
+        }
+        let ftype = read_u64(fields + 16) as usize;
+        let ftlen = read_u64(fields + 24) as usize;
+        let want = if qtype == 28 { "AAAA" } else { "A" };
+        if !buf_eq_str(cbuf + ftype, ftlen, want) {
+            continue;
+        }
+        let fexp = read_u64(fields + 32) as usize;
+        let fexplen = read_u64(fields + 40) as usize;
+        let expiry = parse_num(cbuf + fexp, fexplen);
+        if expiry <= now {
+            return 0;
+        }
+        let fval = read_u64(fields + 48) as usize;
+        let fvlen = read_u64(fields + 56) as usize;
+        let mut k2: usize = 0;
+        while k2 < fvlen {
+            poke(out, k2, peek(cbuf, fval + k2));
+            k2 += 1;
+        }
+        poke(out, fvlen, 0u8);
+        return expiry - now;
+    }
+    0
+}
+
+fn cache_store(name: usize, nlen: usize, qtype: usize, ttl: usize, value: usize) {
+    // Read existing, keep unexpired other entries, append ours.
+    let cbuf = scratch() + 2048;
+    let n = read_file("/tmp/dns-cache.txt", cbuf, 1400);
+    let out = scratch() + 1024;
+    let mut off: usize = 0;
+    let now = time_now();
+    if n > 0 {
+        let len = n as usize;
+        let mut i: usize = 0;
+        while i < len {
+            let line_start = i;
+            while i < len && peek(cbuf, i) != 10u8 {
+                i += 1;
+            }
+            let line_len = i - line_start;
+            i += 1;
+            // expiry is field 3; find second space then parse
+            let mut spaces: usize = 0;
+            let mut j: usize = 0;
+            let mut exp_start: usize = 0;
+            while j < line_len {
+                if peek(cbuf, line_start + j) == 32u8 {
+                    spaces += 1;
+                    if spaces == 2 {
+                        exp_start = j + 1;
+                    }
+                }
+                j += 1;
+            }
+            if spaces < 3 {
+                continue;
+            }
+            let expiry = parse_num(cbuf + line_start + exp_start, line_len - exp_start);
+            if expiry <= now {
+                continue;
+            }
+            // skip same name+type (replaced below)
+            let mut k: usize = 0;
+            while k < line_len && off + k < 900 {
+                poke(out, off + k, peek(cbuf, line_start + k));
+                k += 1;
+            }
+            off += k;
+            poke(out, off, 10u8);
+            off += 1;
+        }
+    }
+    off = buf_put_buf(out, off, name, nlen);
+    poke(out, off, 32u8);
+    off += 1;
+    off = buf_put_str(out, off, if qtype == 28 { "AAAA" } else { "A" });
+    poke(out, off, 32u8);
+    off += 1;
+    // expiry decimal
+    let mut tmp: [u64; 2] = [0u64, 0u64];
+    let tp: usize = unsafe { (&raw const tmp[0]) as usize };
+    let mut v = now + ttl;
+    let mut tl: usize = 0;
+    while v > 0 {
+        poke(tp, tl, (48usize + v % 10) as u8);
+        v = v / 10;
+        tl += 1;
+    }
+    let mut ti: usize = 0;
+    while ti < tl {
+        poke(out, off + ti, peek(tp, tl - 1 - ti));
+        ti += 1;
+    }
+    off += tl;
+    poke(out, off, 32u8);
+    off += 1;
+    off = buf_put_buf(out, off, value, buf_len(value));
+    poke(out, off, 10u8);
+    off += 1;
+    let _w = write_file("/tmp/dns-cache.txt", out, off, 438);
+}
+
+// One DNS query. On success writes value text into out and
+// returns ttl; on CNAME writes target into out and returns
+// 4294967295; on failure returns 0.
+fn dns_query(ns: usize, name: usize, nlen: usize, qtype: usize, out: usize) -> usize {
+    let pkt = scratch();
+    let rbuf = scratch() + 512;
+    let idbuf = scratch() + 1536;
+    let _r = sys_call(SYS_GETRANDOM, idbuf, 2, 0);
+    let qid = dns_get16(idbuf, 0) % 65536;
+    dns_put16(pkt, 0, qid);
+    dns_put16(pkt, 2, 256); // RD
+    dns_put16(pkt, 4, 1);
+    dns_put16(pkt, 6, 0);
+    dns_put16(pkt, 8, 0);
+    dns_put16(pkt, 10, 0);
+    // encode name labels
+    let mut o: usize = 12;
+    let mut i: usize = 0;
+    let mut label_start: usize = 0;
+    while i <= nlen {
+        if i == nlen || peek(name, i) == 46u8 {
+            let llen = i - label_start;
+            if llen == 0 || llen > 63 {
+                return 0;
+            }
+            poke(pkt, o, llen as u8);
+            o += 1;
+            let mut k: usize = 0;
+            while k < llen {
+                poke(pkt, o + k, peek(name, label_start + k));
+                k += 1;
+            }
+            o += llen;
+            label_start = i + 1;
+        }
+        i += 1;
+    }
+    poke(pkt, o, 0u8);
+    o += 1;
+    dns_put16(pkt, o, qtype);
+    dns_put16(pkt, o + 2, 1);
+    o += 4;
+    let s = sys_call(SYS_SOCKET, 2, 2, 0);
+    if s < 0 {
+        return 0;
+    }
+    let si = s as usize;
+    if sys_call(SYS_CONNECT, si, ns, 53) != 0 {
+        let _c = sys_call(SYS_SOCK_CLOSE, si, 0, 0);
+        return 0;
+    }
+    let mut result: usize = 0;
+    let mut attempt: usize = 0;
+    while attempt < 3 && result == 0 {
+        let mut sent = false;
+        let mut stries: usize = 0;
+        while stries < 20 && !sent {
+            if sys_call(SYS_SEND, si, pkt, o) == o as i64 {
+                sent = true;
+            } else {
+                stries += 1;
+                sleep_ms(100);
+            }
+        }
+        if !sent {
+            break;
+        }
+        let deadline = ticks() + 200;
+        while ticks() < deadline && result == 0 {
+            let r = sys_call(SYS_RECV, si, rbuf, 512);
+            if r < 12 {
+                sleep_ms(50);
+                continue;
+            }
+            let rlen = r as usize;
+            if dns_get16(rbuf, 0) != qid {
+                continue;
+            }
+            let qd = dns_get16(rbuf, 4);
+            let an = dns_get16(rbuf, 6);
+            let mut off: usize = 12;
+            let mut qi: usize = 0;
+            while qi < qd {
+                off = dns_skip_name(rbuf, rlen, off) + 4;
+                qi += 1;
+            }
+            let mut ai: usize = 0;
+            while ai < an && off < rlen {
+                off = dns_skip_name(rbuf, rlen, off);
+                if off + 10 > rlen {
+                    break;
+                }
+                let rtype = dns_get16(rbuf, off);
+                let ttl = dns_get32(rbuf, off + 4);
+                let rdlen = dns_get16(rbuf, off + 8);
+                let rdata = off + 10;
+                if rtype == qtype && qtype == 1 && rdlen == 4 {
+                    let ip = dns_get32(rbuf, rdata);
+                    let _l = buf_put_ip(out, 0, ip);
+                    result = ttl;
+                    break;
+                }
+                if rtype == qtype && qtype == 28 && rdlen == 16 {
+                    let _l = format_ipv6(rbuf + rdata, out);
+                    result = ttl;
+                    break;
+                }
+                if rtype == 5 {
+                    let _l = dns_decode_name(rbuf, rlen, rdata, out);
+                    result = 4294967295;
+                    break;
+                }
+                off = rdata + rdlen;
+                ai += 1;
+            }
+            if result == 0 {
+                // valid reply, no usable answer: stop retrying
+                attempt = 3;
+                break;
+            }
+        }
+        attempt += 1;
+    }
+    let _c = sys_call(SYS_SOCK_CLOSE, si, 0, 0);
+    result
+}
+
+fn run() {
+    if argc() < 2 {
+        print_str("usage: resolve <name> [A|AAAA] | resolve --flush\r\n");
+        exit(1);
+    }
+    let name = argv_ptr(1);
+    let nlen = buf_len(name);
+    if buf_eq_str(name, nlen, "--flush") {
+        let buf = scratch();
+        let _w = write_file("/tmp/dns-cache.txt", buf, 0, 438);
+        print_str("dns cache flushed\r\n");
+        exit(0);
+    }
+    let mut qtype: usize = 1;
+    if argc() >= 3 && buf_eq_str(argv_ptr(2), buf_len(argv_ptr(2)), "AAAA") {
+        qtype = 28;
+    }
+    // literal IPv4 needs no lookup
+    if qtype == 1 && parse_ip(name, nlen) != 0 {
+        print_buf(name, nlen);
+        print_str(" A ");
+        print_buf(name, nlen);
+        print_str(" literal\r\n");
+        exit(0);
+    }
+    let value = scratch() + 3584;
+    let cached_ttl = cache_lookup(name, nlen, qtype, value);
+    if cached_ttl > 0 {
+        print_buf(name, nlen);
+        print_str(if qtype == 28 { " AAAA " } else { " A " });
+        print_buf(value, buf_len(value));
+        print_str(" cached ttl=");
+        print_num(cached_ttl);
+        print_str("\r\n");
+        exit(0);
+    }
+    let ns = nameserver();
+    // follow CNAMEs up to 3 hops; cache under the original name
+    let cur = scratch() + 3840;
+    let mut curlen = buf_put_buf(cur, 0, name, nlen);
+    let mut hops: usize = 0;
+    loop {
+        let ttl = dns_query(ns, cur, curlen, qtype, value);
+        if ttl == 4294967295 {
+            hops += 1;
+            if hops > 3 {
+                break;
+            }
+            curlen = buf_put_buf(cur, 0, value, buf_len(value));
+            continue;
+        }
+        if ttl == 0 {
+            print_buf(name, nlen);
+            print_str(" NXDOMAIN/timeout via ");
+            print_ip(ns);
+            print_str("\r\n");
+            exit(1);
+        }
+        cache_store(name, nlen, qtype, ttl, value);
+        print_buf(name, nlen);
+        print_str(if qtype == 28 { " AAAA " } else { " A " });
+        print_buf(value, buf_len(value));
+        print_str(" ttl=");
+        print_num(ttl);
+        print_str(" via ");
+        print_ip(ns);
+        print_str("\r\n");
+        exit(0);
+    }
+    print_str("resolve: CNAME loop\r\n");
+    exit(1);
+}
+
+fn main() {
+    let mut buf: [u64; 1024];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    init_scratch(bp);
+    run();
+}

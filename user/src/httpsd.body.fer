@@ -1,0 +1,1205 @@
+// ---- /bin/httpsd: HTTPS server (Phase D) ----
+// TLS 1.3 server subset, implemented here on extracted
+// packages/crypto primitives (see user/src/httpsd.crypto.fer):
+//   - TLS_CHACHA20_POLY1305_SHA256 only
+//   - X25519 key exchange only
+//   - ecdsa_secp256r1_sha256 CertificateVerify, self-signed
+//     P-256 certificate generated on first boot and stored in
+//     /etc/https/cert.der + /etc/https/key.bin (0600)
+//   - no client certs, ALPN, resumption, 0-RTT, TLS 1.2
+// This is a port of the *approach* of packages/tls, not the
+// package itself: tls (3,408 lines) + crypto (7,283 lines)
+// compile to ~444 KB freestanding, over the FerFS file limit,
+// and tls depends on std::net/std::fs/std::time which do not
+// exist freestanding. Entropy: SYS_GETRANDOM (RDRAND when the
+// CPU exposes it, else a weak xorshift fallback — logged).
+
+pub fn random_bytes(n: i32) -> Result<Vec<u8>, String> {
+    if n <= 0 || n > 1024 {
+        return Err(String::from("invalid random length"));
+    }
+    let mut buf: [u64; 128] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    let r = sys_call(SYS_GETRANDOM, bp, n as usize, 0);
+    if r != n as i64 {
+        return Err(String::from("cannot read random"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < n {
+        out.push(peek(bp, i as usize));
+        i += 1;
+    }
+    return Ok(out);
+}
+
+fn vcopy(v: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < v.len() {
+        out.push(v[i]);
+        i += 1;
+    }
+    out
+}
+
+fn vslice(v: &Vec<u8>, start: i32, len: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < len {
+        out.push(v[start + i]);
+        i += 1;
+    }
+    out
+}
+
+fn vpush(out: &mut Vec<u8>, v: &Vec<u8>) {
+    let mut i: i32 = 0;
+    while i < v.len() {
+        out.push(v[i]);
+        i += 1;
+    }
+}
+
+fn vpush_str(out: &mut Vec<u8>, s: &str) {
+    let mut i: i32 = 0;
+    while i < s.len() {
+        out.push(s[i] as u8);
+        i += 1;
+    }
+}
+
+fn push16(out: &mut Vec<u8>, v: i32) {
+    out.push(((v >> 8) & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+fn push24(out: &mut Vec<u8>, v: i32) {
+    out.push(((v >> 16) & 255) as u8);
+    out.push(((v >> 8) & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+fn get16(v: &Vec<u8>, off: i32) -> i32 {
+    ((v[off] as i32) << 8) | (v[off + 1] as i32)
+}
+
+fn zeros(n: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < n {
+        out.push(0);
+        i += 1;
+    }
+    out
+}
+
+// ---- socket I/O over packed buffers ----
+fn sock_send_all(s: usize, data: &Vec<u8>) -> bool {
+    let buf = scratch() + 4096;
+    let mut done: i32 = 0;
+    while done < data.len() {
+        let mut chunk = data.len() - done;
+        if chunk > 1000 {
+            chunk = 1000;
+        }
+        let mut i: i32 = 0;
+        while i < chunk {
+            poke(buf, i as usize, data[done + i]);
+            i += 1;
+        }
+        let mut sent = false;
+        let mut tries: usize = 0;
+        while tries < 100 && !sent {
+            let r = sys_call(SYS_SEND, s, buf, chunk as usize);
+            if r == chunk as i64 {
+                sent = true;
+            } else if r == 0 {
+                return false;
+            } else {
+                tries += 1;
+                sleep_ms(50);
+            }
+        }
+        if !sent {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}
+
+// Read more bytes into inbox; false on close/timeout.
+fn sock_fill(s: usize, inbox: &mut Vec<u8>) -> bool {
+    let buf = scratch() + 5120;
+    let mut tries: usize = 0;
+    while tries < 200 {
+        let r = sys_call(SYS_RECV, s, buf, 2048);
+        if r > 0 {
+            let mut i: i64 = 0;
+            while i < r {
+                inbox.push(peek(buf, i as usize));
+                i += 1;
+            }
+            return true;
+        }
+        if r == 0 {
+            return false;
+        }
+        tries += 1;
+        sleep_ms(50);
+    }
+    false
+}
+
+// Take n bytes from the front of inbox (filling as needed).
+fn take(s: usize, inbox: &mut Vec<u8>, n: i32) -> Vec<u8> {
+    while inbox.len() < n {
+        if !sock_fill(s, &mut *inbox) {
+            return Vec::new();
+        }
+    }
+    let out = vslice(&*inbox, 0, n);
+    let rest = vslice(&*inbox, n, inbox.len() - n);
+    *inbox = rest;
+    out
+}
+
+// ---- DER helpers for the self-signed certificate ----
+fn der_len(out: &mut Vec<u8>, len: i32) {
+    if len < 128 {
+        out.push(len as u8);
+    } else if len < 256 {
+        out.push(129);
+        out.push(len as u8);
+    } else {
+        out.push(130);
+        push16(out, len);
+    }
+}
+
+fn der_tlv(tag: i32, body: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(tag as u8);
+    der_len(&mut out, body.len());
+    vpush(&mut out, body);
+    out
+}
+
+fn der_oid_ecdsa_sha256() -> Vec<u8> {
+    // 1.2.840.10045.4.3.2
+    let mut b: Vec<u8> = Vec::new();
+    let bytes: [i32; 8] = [42, 134, 72, 206, 61, 4, 3, 2];
+    let mut i: i32 = 0;
+    while i < 8 {
+        b.push(bytes[i] as u8);
+        i += 1;
+    }
+    der_tlv(6, &b)
+}
+
+fn der_name() -> Vec<u8> {
+    // Name ::= SEQUENCE { SET { SEQUENCE { OID 2.5.4.3, UTF8 "feros" } } }
+    let mut oid_body: Vec<u8> = Vec::new();
+    oid_body.push(85);
+    oid_body.push(4);
+    oid_body.push(3);
+    let oid = der_tlv(6, &oid_body);
+    let mut cn: Vec<u8> = Vec::new();
+    vpush_str(&mut cn, "feros");
+    let cn_tlv = der_tlv(12, &cn);
+    let mut atv_body: Vec<u8> = Vec::new();
+    vpush(&mut atv_body, &oid);
+    vpush(&mut atv_body, &cn_tlv);
+    let atv = der_tlv(48, &atv_body);
+    let set = der_tlv(49, &atv);
+    der_tlv(48, &set)
+}
+
+fn ecdsa_der_sig(raw: &Vec<u8>) -> Vec<u8> {
+    // raw r||s (32+32) -> SEQUENCE { INTEGER r, INTEGER s }
+    let mut body: Vec<u8> = Vec::new();
+    let mut part: i32 = 0;
+    while part < 2 {
+        let mut v = vslice(raw, part * 32, 32);
+        // strip leading zeros, keep sign positive
+        while v.len() > 1 && v[0] == 0 {
+            v = vslice(&v, 1, v.len() - 1);
+        }
+        let mut int_body: Vec<u8> = Vec::new();
+        if v[0] >= 128 {
+            int_body.push(0);
+        }
+        vpush(&mut int_body, &v);
+        let int_tlv = der_tlv(2, &int_body);
+        vpush(&mut body, &int_tlv);
+        part += 1;
+    }
+    der_tlv(48, &body)
+}
+
+fn build_cert(key: &Vec<u8>, pubkey: &Vec<u8>) -> Vec<u8> {
+    // TBSCertificate
+    let mut tbs: Vec<u8> = Vec::new();
+    let mut ver_body: Vec<u8> = Vec::new();
+    ver_body.push(2);
+    ver_body.push(1);
+    ver_body.push(2);
+    let ver = der_tlv(160, &ver_body);
+    vpush(&mut tbs, &ver);
+    let mut serial_body: Vec<u8> = Vec::new();
+    serial_body.push(1);
+    let serial = der_tlv(2, &serial_body);
+    vpush(&mut tbs, &serial);
+    let alg = der_tlv(48, &der_oid_ecdsa_sha256());
+    vpush(&mut tbs, &alg);
+    let name = der_name();
+    vpush(&mut tbs, &name);
+    // validity 2026-01-01 .. 2036-01-01 UTCTime
+    let mut val_body: Vec<u8> = Vec::new();
+    let mut nb: Vec<u8> = Vec::new();
+    vpush_str(&mut nb, "260101000000Z");
+    let nb_tlv = der_tlv(23, &nb);
+    let mut na: Vec<u8> = Vec::new();
+    vpush_str(&mut na, "360101000000Z");
+    let na_tlv = der_tlv(23, &na);
+    vpush(&mut val_body, &nb_tlv);
+    vpush(&mut val_body, &na_tlv);
+    let validity = der_tlv(48, &val_body);
+    vpush(&mut tbs, &validity);
+    vpush(&mut tbs, &name);
+    // SPKI: SEQUENCE { SEQUENCE { OID ecPublicKey, OID prime256v1 },
+    //                  BIT STRING point }
+    let mut spki_alg_body: Vec<u8> = Vec::new();
+    let mut oid1: Vec<u8> = Vec::new();
+    let b1: [i32; 7] = [42, 134, 72, 206, 61, 2, 1];
+    let mut i: i32 = 0;
+    while i < 7 {
+        oid1.push(b1[i] as u8);
+        i += 1;
+    }
+    let oid1_tlv = der_tlv(6, &oid1);
+    let mut oid2: Vec<u8> = Vec::new();
+    let b2: [i32; 8] = [42, 134, 72, 206, 61, 3, 1, 7];
+    i = 0;
+    while i < 8 {
+        oid2.push(b2[i] as u8);
+        i += 1;
+    }
+    let oid2_tlv = der_tlv(6, &oid2);
+    vpush(&mut spki_alg_body, &oid1_tlv);
+    vpush(&mut spki_alg_body, &oid2_tlv);
+    let spki_alg = der_tlv(48, &spki_alg_body);
+    let mut bit_body: Vec<u8> = Vec::new();
+    bit_body.push(0);
+    vpush(&mut bit_body, pubkey);
+    let bit = der_tlv(3, &bit_body);
+    let mut spki_body: Vec<u8> = Vec::new();
+    vpush(&mut spki_body, &spki_alg);
+    vpush(&mut spki_body, &bit);
+    let spki = der_tlv(48, &spki_body);
+    vpush(&mut tbs, &spki);
+    // extensions [3]: SAN dNSName localhost + iPAddress 127.0.0.1
+    let mut san_body: Vec<u8> = Vec::new();
+    let mut dns_name: Vec<u8> = Vec::new();
+    vpush_str(&mut dns_name, "localhost");
+    let dns_tlv = der_tlv(130, &dns_name);
+    vpush(&mut san_body, &dns_tlv);
+    let mut ip_body: Vec<u8> = Vec::new();
+    ip_body.push(127);
+    ip_body.push(0);
+    ip_body.push(0);
+    ip_body.push(1);
+    let ip_tlv = der_tlv(135, &ip_body);
+    vpush(&mut san_body, &ip_tlv);
+    let san_seq = der_tlv(48, &san_body);
+    let mut san_oid_body: Vec<u8> = Vec::new();
+    san_oid_body.push(85);
+    san_oid_body.push(29);
+    san_oid_body.push(17);
+    let san_oid = der_tlv(6, &san_oid_body);
+    let san_octet = der_tlv(4, &san_seq);
+    let mut ext_body: Vec<u8> = Vec::new();
+    vpush(&mut ext_body, &san_oid);
+    vpush(&mut ext_body, &san_octet);
+    let ext = der_tlv(48, &ext_body);
+    let exts = der_tlv(48, &ext);
+    let ext_wrap = der_tlv(163, &exts);
+    vpush(&mut tbs, &ext_wrap);
+    let tbs_tlv = der_tlv(48, &tbs);
+    // sign
+    let hash = sha256(&tbs_tlv);
+    let raw_sig = sign_fixed(key, &hash);
+    let der_sig = ecdsa_der_sig(&raw_sig);
+    let mut sig_body: Vec<u8> = Vec::new();
+    sig_body.push(0);
+    vpush(&mut sig_body, &der_sig);
+    let sig_bit = der_tlv(3, &sig_body);
+    let mut cert_body: Vec<u8> = Vec::new();
+    vpush(&mut cert_body, &tbs_tlv);
+    vpush(&mut cert_body, &alg);
+    vpush(&mut cert_body, &sig_bit);
+    der_tlv(48, &cert_body)
+}
+
+// Load or generate key+cert. Returns (key, cert).
+fn load_or_make_cert() -> (Vec<u8>, Vec<u8>) {
+    let buf = scratch() + 2048;
+    let kn = read_file("/etc/https/key.bin", buf, 64);
+    let cn = read_file("/etc/https/cert.der", buf + 512, 1500);
+    if kn == 32 && cn > 100 {
+        let mut key: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < 32 {
+            key.push(peek(buf, i));
+            i += 1;
+        }
+        let mut cert: Vec<u8> = Vec::new();
+        i = 0;
+        while i < cn as usize {
+            cert.push(peek(buf + 512, i));
+            i += 1;
+        }
+        print_str("HTTPS cert loaded from /etc/https/cert.der\r\n");
+        return (key, cert);
+    }
+    // generate
+    let mut key: Vec<u8> = Vec::new();
+    let mut pubkey: Vec<u8> = Vec::new();
+    let mut tries: i32 = 0;
+    while tries < 20 {
+        key = match random_bytes(32) {
+            Ok(v) => v,
+            Err(_) => Vec::new(),
+        };
+        if key.len() == 32 {
+            match p256_base_mult(&key) {
+                Ok(p) => {
+                    pubkey = p;
+                    break;
+                }
+                Err(_) => {
+                    tries += 1;
+                }
+            }
+        } else {
+            tries += 1;
+        }
+    }
+    let cert = build_cert(&key, &pubkey);
+    // store
+    let mut i: i32 = 0;
+    while i < key.len() {
+        poke(buf, i as usize, key[i]);
+        i += 1;
+    }
+    let _w = write_file("/etc/https/key.bin", buf, 32, 384);
+    i = 0;
+    while i < cert.len() {
+        poke(buf, i as usize, cert[i]);
+        i += 1;
+    }
+    let _w2 = write_file("/etc/https/cert.der", buf, cert.len() as usize, 420);
+    print_str("HTTPS self-signed cert generated and stored\r\n");
+    print_str("HTTPS restarting for fresh heap\r\n");
+    exit(0);
+    (key, cert)
+}
+
+fn derive_secret(secret: &Vec<u8>, label: &str, transcript: &Vec<u8>) -> Vec<u8> {
+    let th = sha256(transcript);
+    match hkdf_expand_label(secret, label, &th, 32) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    }
+}
+
+fn traffic_keys(secret: &Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    let empty: Vec<u8> = Vec::new();
+    let key = match hkdf_expand_label(secret, "key", &empty, 32) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let iv = match hkdf_expand_label(secret, "iv", &empty, 12) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    (key, iv)
+}
+
+fn nonce_for(iv: &Vec<u8>, seq: i64) -> Vec<u8> {
+    let mut nonce = vcopy(iv);
+    let mut i: i32 = 0;
+    while i < 8 {
+        let idx = 11 - i;
+        let b = ((seq >> (i as i64 * 8)) & 255) as u8;
+        // Vec index assignment: rebuild (Ferra Vec has no index-assign?)
+        let mut rebuilt: Vec<u8> = Vec::new();
+        let mut j: i32 = 0;
+        while j < nonce.len() {
+            if j == idx {
+                rebuilt.push(nonce[j] ^ b);
+            } else {
+                rebuilt.push(nonce[j]);
+            }
+            j += 1;
+        }
+        nonce = rebuilt;
+        i += 1;
+    }
+    nonce
+}
+
+// Encrypt one record: plaintext with inner type appended.
+fn seal_record(key: &Vec<u8>, iv: &Vec<u8>, seq: i64, inner_type: i32, data: &Vec<u8>) -> Vec<u8> {
+    let mut plain = vcopy(data);
+    plain.push(inner_type as u8);
+    let mut header: Vec<u8> = Vec::new();
+    header.push(23);
+    push16(&mut header, 771);
+    push16(&mut header, plain.len() + 16);
+    let nonce = nonce_for(iv, seq);
+    let ct = match chacha20_poly1305_encrypt(key, &nonce, &plain, &header) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let mut out = header;
+    vpush(&mut out, &ct);
+    out
+}
+
+fn open_record(key: &Vec<u8>, iv: &Vec<u8>, seq: i64, header: &Vec<u8>, ct: &Vec<u8>) -> Vec<u8> {
+    let nonce = nonce_for(iv, seq);
+    match chacha20_poly1305_decrypt(key, &nonce, ct, header) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    }
+}
+
+// Parse ClientHello body; returns (session_id, client_pubkey)
+// or empty pubkey on failure / unsupported.
+fn parse_client_hello(chb: &Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    let empty: Vec<u8> = Vec::new();
+    if chb.len() < 38 {
+        return (empty, Vec::new());
+    }
+    let sess_len = chb[34] as i32;
+    let sess = vslice(chb, 35, sess_len);
+    let mut o = 35 + sess_len;
+    if o + 2 > chb.len() {
+        return (vcopy(&sess), Vec::new());
+    }
+    let cs_len = get16(chb, o);
+    let mut haschacha: bool = false;
+    let mut i: i32 = 0;
+    while i + 1 < cs_len {
+        if get16(chb, o + 2 + i) == 4867 {
+            haschacha = true;
+        }
+        i += 2;
+    }
+    o += 2 + cs_len;
+    if o >= chb.len() {
+        return (vcopy(&sess), Vec::new());
+    }
+    let comp_len = chb[o] as i32;
+    o += 1 + comp_len;
+    if o + 2 > chb.len() {
+        return (vcopy(&sess), Vec::new());
+    }
+    let ext_total = get16(chb, o);
+    o += 2;
+    let ext_end = o + ext_total;
+    let mut pubkey: Vec<u8> = Vec::new();
+    let mut has_tls: bool = false;
+    while o + 4 <= ext_end && o + 4 <= chb.len() {
+        let etype = get16(chb, o);
+        let elen = get16(chb, o + 2);
+        let edata = o + 4;
+        if etype == 43 {
+            // supported_versions: list of u16
+            let list_len = chb[edata] as i32;
+            let mut j: i32 = 0;
+            while j + 1 < list_len {
+                if get16(chb, edata + 1 + j) == 772 {
+                    has_tls = true;
+                }
+                j += 2;
+            }
+        } else if etype == 51 {
+            // key_share: u16 list len, entries group+len+key
+            let mut j = edata + 2;
+            let list_end = edata + elen;
+            while j + 4 <= list_end {
+                let group = get16(chb, j);
+                let klen = get16(chb, j + 2);
+                if group == 29 && klen == 32 {
+                    pubkey = vslice(chb, j + 4, 32);
+                }
+                j += 4 + klen;
+            }
+        }
+        o = edata + elen;
+    }
+    let result: Vec<u8> = if !haschacha || !has_tls {
+        Vec::new()
+    } else {
+        pubkey
+    };
+    (sess, result)
+}
+
+fn handle_client(s: usize, cert: &Vec<u8>, key: &Vec<u8>) -> bool {
+    let mut inbox: Vec<u8> = Vec::new();
+    // --- read ClientHello record(s): first handshake message ---
+    let mut hs_buf: Vec<u8> = Vec::new();
+    let mut client_hello: Vec<u8> = Vec::new();
+    while client_hello.len() == 0 {
+        let header = take(s, &mut inbox, 5);
+        if header.len() < 5 {
+            return false;
+        }
+        let rtype = header[0] as i32;
+        let rlen = get16(&header, 3);
+        if rlen > 8192 {
+            return false;
+        }
+        let payload = take(s, &mut inbox, rlen);
+        if payload.len() < rlen {
+            return false;
+        }
+        if rtype == 20 {
+            continue; // change_cipher_spec, ignore
+        }
+        if rtype != 22 {
+            return false;
+        }
+        vpush(&mut hs_buf, &payload);
+        if hs_buf.len() >= 4 {
+            let mlen = ((hs_buf[1] as i32) << 16) | ((hs_buf[2] as i32) << 8) | (hs_buf[3] as i32);
+            if hs_buf.len() >= 4 + mlen {
+                if hs_buf[0] != 1 {
+                    return false;
+                }
+                client_hello = vslice(&hs_buf, 0, 4 + mlen);
+            }
+        }
+    }
+    let ch_body = vslice(&client_hello, 4, client_hello.len() - 4);
+    let (sid, client_pub) = parse_client_hello(&ch_body);
+    if client_pub.len() != 32 {
+        print_str("HTTPS unsupported ClientHello (need TLS1.3+X25519+ChaCha)\r\n");
+        return false;
+    }
+    print_str("HTTPS ClientHello OK\r\n");
+    // --- server key share + ServerHello ---
+    let server_priv0 = match random_bytes(32) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let server_priv = vcopy(&server_priv0);
+    let server_pub = match x25519_base(&server_priv) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let shared = match x25519(&server_priv, &client_pub) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let server_random = match random_bytes(32) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let mut sh_body: Vec<u8> = Vec::new();
+    push16(&mut sh_body, 771);
+    vpush(&mut sh_body, &server_random);
+    sh_body.push(sid.len() as u8);
+    vpush(&mut sh_body, &sid);
+    push16(&mut sh_body, 4867); // TLS_CHACHA20_POLY1305_SHA256
+    sh_body.push(0);
+    let mut exts: Vec<u8> = Vec::new();
+    push16(&mut exts, 43);
+    push16(&mut exts, 2);
+    push16(&mut exts, 772);
+    push16(&mut exts, 51);
+    push16(&mut exts, 36);
+    push16(&mut exts, 29);
+    push16(&mut exts, 32);
+    vpush(&mut exts, &server_pub);
+    push16(&mut sh_body, exts.len());
+    vpush(&mut sh_body, &exts);
+    let mut sh: Vec<u8> = Vec::new();
+    sh.push(2);
+    push24(&mut sh, sh_body.len());
+    vpush(&mut sh, &sh_body);
+    let mut sh_record: Vec<u8> = Vec::new();
+    sh_record.push(22);
+    push16(&mut sh_record, 771);
+    push16(&mut sh_record, sh.len());
+    vpush(&mut sh_record, &sh);
+    if !sock_send_all(s, &sh_record) {
+        return false;
+    }
+    print_str("HTTPS ServerHello sent\r\n");
+    // --- key schedule ---
+    let mut transcript: Vec<u8> = Vec::new();
+    vpush(&mut transcript, &client_hello);
+    vpush(&mut transcript, &sh);
+    let zero32 = zeros(32);
+    // HKDF-Extract is HMAC(salt, ikm) directly.
+    let early_secret = hmac_sha256(&zero32, &zero32);
+    let empty_vec: Vec<u8> = Vec::new();
+    let empty_hash = sha256(&empty_vec);
+    let derived = match hkdf_expand_label(&early_secret, "derived", &empty_hash, 32) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let handshake_secret = hmac_sha256(&derived, &shared);
+    let c_hs = derive_secret(&handshake_secret, "c hs traffic", &transcript);
+    let s_hs = derive_secret(&handshake_secret, "s hs traffic", &transcript);
+    let (c_hs_key, c_hs_iv) = traffic_keys(&c_hs);
+    let (s_hs_key, s_hs_iv) = traffic_keys(&s_hs);
+    // --- encrypted flight: EE, Cert, CertVerify, Finished ---
+    let mut flight: Vec<u8> = Vec::new();
+    // EncryptedExtensions: empty extension list
+    let mut ee: Vec<u8> = Vec::new();
+    ee.push(8);
+    push24(&mut ee, 2);
+    push16(&mut ee, 0);
+    vpush(&mut flight, &ee);
+    vpush(&mut transcript, &ee);
+    // Certificate
+    let mut cert_body: Vec<u8> = Vec::new();
+    cert_body.push(0); // context
+    let mut entry: Vec<u8> = Vec::new();
+    push24(&mut entry, cert.len());
+    vpush(&mut entry, cert);
+    push16(&mut entry, 0);
+    push24(&mut cert_body, entry.len());
+    vpush(&mut cert_body, &entry);
+    let mut cert_msg: Vec<u8> = Vec::new();
+    cert_msg.push(11);
+    push24(&mut cert_msg, cert_body.len());
+    vpush(&mut cert_msg, &cert_body);
+    vpush(&mut flight, &cert_msg);
+    vpush(&mut transcript, &cert_msg);
+    // CertificateVerify
+    let mut cv_content: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < 64 {
+        cv_content.push(32);
+        i += 1;
+    }
+    vpush_str(&mut cv_content, "TLS 1.3, server CertificateVerify");
+    cv_content.push(0);
+    let th = sha256(&transcript);
+    vpush(&mut cv_content, &th);
+    let cv_hash = sha256(&cv_content);
+    let raw_sig = sign_fixed(key, &cv_hash);
+    if raw_sig.len() != 64 {
+        print_str("HTTPS sign failed\r\n");
+        return false;
+    }
+    let der_sig = ecdsa_der_sig(&raw_sig);
+    let mut cv_body: Vec<u8> = Vec::new();
+    push16(&mut cv_body, 1027); // ecdsa_secp256r1_sha256
+    push16(&mut cv_body, der_sig.len());
+    vpush(&mut cv_body, &der_sig);
+    let mut cv_msg: Vec<u8> = Vec::new();
+    cv_msg.push(15);
+    push24(&mut cv_msg, cv_body.len());
+    vpush(&mut cv_msg, &cv_body);
+    vpush(&mut flight, &cv_msg);
+    vpush(&mut transcript, &cv_msg);
+    // Finished
+    let empty2: Vec<u8> = Vec::new();
+    let finished_key = match hkdf_expand_label(&s_hs, "finished", &empty2, 32) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let verify_data = hmac_sha256(&finished_key, &sha256(&transcript));
+    let mut fin_msg: Vec<u8> = Vec::new();
+    fin_msg.push(20);
+    push24(&mut fin_msg, verify_data.len());
+    vpush(&mut fin_msg, &verify_data);
+    vpush(&mut flight, &fin_msg);
+    vpush(&mut transcript, &fin_msg);
+    let sealed = seal_record(&s_hs_key, &s_hs_iv, 0, 22, &flight);
+    if !sock_send_all(s, &sealed) {
+        return false;
+    }
+    print_str("HTTPS flight sent\r\n");
+    // --- master secret / application keys ---
+    let derived2 = match hkdf_expand_label(&handshake_secret, "derived", &empty_hash, 32) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let master_secret = hmac_sha256(&derived2, &zero32);
+    let c_ap = derive_secret(&master_secret, "c ap traffic", &transcript);
+    let s_ap = derive_secret(&master_secret, "s ap traffic", &transcript);
+    let (c_ap_key, c_ap_iv) = traffic_keys(&c_ap);
+    let (s_ap_key, s_ap_iv) = traffic_keys(&s_ap);
+    // --- read client Finished (encrypted, hs keys) ---
+    let mut c_seq: i64 = 0;
+    let mut got_finished = false;
+    let mut app_plain: Vec<u8> = Vec::new();
+    while !got_finished {
+        let header = take(s, &mut inbox, 5);
+        if header.len() < 5 {
+            return false;
+        }
+        let rtype = header[0] as i32;
+        let rlen = get16(&header, 3);
+        if rlen > 8192 {
+            return false;
+        }
+        let payload = take(s, &mut inbox, rlen);
+        if payload.len() < rlen {
+            return false;
+        }
+        if rtype == 20 {
+            continue;
+        }
+        if rtype != 23 {
+            return false;
+        }
+        let plain = open_record(&c_hs_key, &c_hs_iv, c_seq, &header, &payload);
+        c_seq += 1;
+        if plain.len() == 0 {
+            print_str("HTTPS client Finished decrypt failed\r\n");
+            return false;
+        }
+        // strip inner type + padding zeros
+        let mut end = plain.len();
+        while end > 0 && plain[end - 1] == 0 {
+            end -= 1;
+        }
+        if end == 0 {
+            continue;
+        }
+        let inner = plain[end - 1] as i32;
+        let data = vslice(&plain, 0, end - 1);
+        if inner == 22 {
+            // expect Finished; verify
+            if data.len() >= 4 && data[0] == 20 {
+                let c_fin_key = match hkdf_expand_label(&c_hs, "finished", &empty2, 32) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                };
+                let expect = hmac_sha256(&c_fin_key, &sha256(&transcript));
+                let got = vslice(&data, 4, data.len() - 4);
+                if got.len() != expect.len() {
+                    return false;
+                }
+                let mut diff: i32 = 0;
+                let mut j: i32 = 0;
+                while j < expect.len() {
+                    diff = diff | ((got[j] as i32) ^ (expect[j] as i32));
+                    j += 1;
+                }
+                if diff != 0 {
+                    print_str("HTTPS client Finished verify failed\r\n");
+                    return false;
+                }
+                got_finished = true;
+            }
+        }
+    }
+    print_str("HTTPS handshake OK\r\n");
+    // --- application data: one HTTP request ---
+    let mut c_ap_seq: i64 = 0;
+    let mut s_ap_seq: i64 = 0;
+    let mut request: Vec<u8> = Vec::new();
+    let mut rounds: i32 = 0;
+    while rounds < 20 {
+        // complete request?
+        let mut complete = false;
+        if request.len() >= 4 {
+            let mut j: i32 = 0;
+            while j + 3 < request.len() {
+                if request[j] == 13 && request[j + 1] == 10
+                    && request[j + 2] == 13 && request[j + 3] == 10
+                {
+                    complete = true;
+                }
+                j += 1;
+            }
+        }
+        if complete {
+            break;
+        }
+        let header = take(s, &mut inbox, 5);
+        if header.len() < 5 {
+            return false;
+        }
+        let rtype = header[0] as i32;
+        let rlen = get16(&header, 3);
+        if rlen > 8192 {
+            return false;
+        }
+        let payload = take(s, &mut inbox, rlen);
+        if payload.len() < rlen {
+            return false;
+        }
+        if rtype == 20 {
+            continue;
+        }
+        if rtype != 23 {
+            return false;
+        }
+        let plain = open_record(&c_ap_key, &c_ap_iv, c_ap_seq, &header, &payload);
+        c_ap_seq += 1;
+        if plain.len() == 0 {
+            return false;
+        }
+        let mut end = plain.len();
+        while end > 0 && plain[end - 1] == 0 {
+            end -= 1;
+        }
+        if end == 0 {
+            continue;
+        }
+        let inner = plain[end - 1] as i32;
+        if inner == 21 {
+            return true; // close_notify
+        }
+        if inner == 23 {
+            let data = vslice(&plain, 0, end - 1);
+            vpush(&mut request, &data);
+        }
+        rounds += 1;
+    }
+    let _a = app_plain;
+    // response
+    let mut body: Vec<u8> = Vec::new();
+    vpush_str(&mut body, "<!doctype html><title>FerOS HTTPS</title><h1>FerOS HTTPS OK</h1><p>TLS 1.3 (X25519 + ChaCha20-Poly1305) served by /bin/httpsd on FerOS.</p>\n");
+    let mut resp: Vec<u8> = Vec::new();
+    vpush_str(&mut resp, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ");
+    // decimal body length
+    let mut digits: Vec<u8> = Vec::new();
+    let mut v = body.len();
+    if v == 0 {
+        digits.push(48);
+    }
+    while v > 0 {
+        digits.push((48 + v % 10) as u8);
+        v = v / 10;
+    }
+    let mut di = digits.len() - 1;
+    while di >= 0 {
+        resp.push(digits[di]);
+        di -= 1;
+    }
+    vpush_str(&mut resp, "\r\nConnection: close\r\n\r\n");
+    vpush(&mut resp, &body);
+    let sealed_resp = seal_record(&s_ap_key, &s_ap_iv, s_ap_seq, 23, &resp);
+    s_ap_seq += 1;
+    if !sock_send_all(s, &sealed_resp) {
+        return false;
+    }
+    // close_notify alert (warning, close_notify=0)
+    let mut alert: Vec<u8> = Vec::new();
+    alert.push(1);
+    alert.push(0);
+    let sealed_alert = seal_record(&s_ap_key, &s_ap_iv, s_ap_seq, 21, &alert);
+    let _sent = sock_send_all(s, &sealed_alert);
+    print_str("HTTPS request served\r\n");
+    true
+}
+
+// ---- fixed-buffer mod-n arithmetic for ECDSA signing ----
+// The extracted p256_modn_* functions allocate a Vec per
+// normalize/add; modn_mul is double-and-add (256 iterations)
+// and modn_invert is 256 muls, so one extracted
+// ecdsa_p256_sign allocates tens of MiB of limb Vecs and
+// OOMs the bump/free-list heap in ring 3. This version does
+// the same 16x16-bit-limb arithmetic in stack buffers with
+// no allocation. R = k*G still uses the extracted
+// p256_scalar_mult (one scalar multiplication fits).
+// Buffers are 16 i64 limbs little-endian at a usize base.
+
+fn mn_get(b: usize, i: i32) -> i64 {
+    read_u64(b + (i as usize) * 8) as i64
+}
+
+fn mn_put(b: usize, i: i32, v: i64) {
+    write_u64(b + (i as usize) * 8, v as u64);
+}
+
+fn mn_n(i: i32) -> i64 {
+    // group order n, 16-bit limbs little-endian
+    if i == 0 { return 9553; }
+    if i == 1 { return 64611; }
+    if i == 2 { return 51906; }
+    if i == 3 { return 62393; }
+    if i == 4 { return 40580; }
+    if i == 5 { return 42775; }
+    if i == 6 { return 64173; }
+    if i == 7 { return 48358; }
+    if i == 12 { return 0; }
+    if i == 13 { return 0; }
+    65535
+}
+
+fn mn_normalize(w: usize) {
+    let mut round: i32 = 0;
+    while round < 4 {
+        let mut changed = false;
+        let mut j: i32 = 0;
+        while j < 15 {
+            let v = mn_get(w, j);
+            if v >= 65536 {
+                changed = true;
+                mn_put(w, j, v & 65535);
+                mn_put(w, j + 1, mn_get(w, j + 1) + (v >> 16));
+            }
+            j += 1;
+        }
+        if !changed {
+            break;
+        }
+        round += 1;
+    }
+    let mut tries: i32 = 0;
+    while tries < 4 {
+        let mut ge = true;
+        let mut j2: i32 = 15;
+        while j2 >= 0 {
+            if mn_get(w, j2) > mn_n(j2) {
+                break;
+            }
+            if mn_get(w, j2) < mn_n(j2) {
+                ge = false;
+                break;
+            }
+            j2 -= 1;
+        }
+        if !ge {
+            break;
+        }
+        let mut borrow: i64 = 0;
+        let mut k2: i32 = 0;
+        while k2 < 16 {
+            let d = mn_get(w, k2) - mn_n(k2) - borrow;
+            if d < 0 {
+                mn_put(w, k2, d + 65536);
+                borrow = 1;
+            } else {
+                mn_put(w, k2, d);
+                borrow = 0;
+            }
+            k2 += 1;
+        }
+        tries += 1;
+    }
+}
+
+fn mn_copy(dst: usize, src: usize) {
+    let mut i: i32 = 0;
+    while i < 16 {
+        mn_put(dst, i, mn_get(src, i));
+        i += 1;
+    }
+}
+
+fn mn_add(dst: usize, a: usize, b: usize) {
+    let mut i: i32 = 0;
+    while i < 16 {
+        mn_put(dst, i, mn_get(a, i) + mn_get(b, i));
+        i += 1;
+    }
+    mn_normalize(dst);
+}
+
+fn mn_mul(dst: usize, a: usize, b: usize, tmp: usize) {
+    // double-and-add over bits of b; dst may alias a or b
+    // only via tmp staging by caller (we stage a/b first).
+    let mut acc: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let accp: usize = unsafe { (&raw const acc[0]) as usize };
+    let mut av: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let avp: usize = unsafe { (&raw const av[0]) as usize };
+    let mut bv: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bvp: usize = unsafe { (&raw const bv[0]) as usize };
+    mn_copy(avp, a);
+    mn_copy(bvp, b);
+    let mut bit: i32 = 255;
+    while bit >= 0 {
+        let mut i: i32 = 0;
+        while i < 16 {
+            mn_put(tmp, i, mn_get(accp, i) + mn_get(accp, i));
+            i += 1;
+        }
+        mn_normalize(tmp);
+        mn_copy(accp, tmp);
+        let limb = bit / 16;
+        let shift = (bit % 16) as i64;
+        if ((mn_get(bvp, limb) >> shift) & 1) == 1 {
+            mn_add(tmp, accp, avp);
+            mn_copy(accp, tmp);
+        }
+        bit -= 1;
+    }
+    mn_copy(dst, accp);
+}
+
+fn mn_invert(dst: usize, a: usize, tmp: usize) {
+    // a^(n-2), square-and-multiply
+    let mut acc: [u64; 16] = [1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let accp: usize = unsafe { (&raw const acc[0]) as usize };
+    let mut bit: i32 = 255;
+    while bit >= 0 {
+        mn_mul(tmp, accp, accp, tmp + 128);
+        mn_copy(accp, tmp);
+        let limb = bit / 16;
+        let shift = (bit % 16) as i64;
+        let explimb = if limb == 0 { mn_n(0) - 2 } else { mn_n(limb) };
+        if ((explimb >> shift) & 1) == 1 {
+            mn_mul(tmp, accp, a, tmp + 128);
+            mn_copy(accp, tmp);
+        }
+        bit -= 1;
+    }
+    mn_copy(dst, accp);
+}
+
+fn mn_from_bytes(dst: usize, bytes: &Vec<u8>) {
+    let mut i: i32 = 0;
+    while i < 16 {
+        let hi = bytes[31 - i * 2 - 1] as i64;
+        let lo = bytes[31 - i * 2] as i64;
+        mn_put(dst, i, hi * 256 + lo);
+        i += 1;
+    }
+    mn_normalize(dst);
+}
+
+fn mn_to_bytes(src: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 15;
+    while i >= 0 {
+        let v = mn_get(src, i);
+        out.push(((v >> 8) & 255) as u8);
+        out.push((v & 255) as u8);
+        i -= 1;
+    }
+    out
+}
+
+fn mn_is_zero(a: usize) -> bool {
+    let mut i: i32 = 0;
+    while i < 16 {
+        if mn_get(a, i) != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// ECDSA P-256 sign, RFC 6979 deterministic nonce (extracted),
+// R = k*G (extracted scalar mult), s via fixed-buffer mod-n.
+fn sign_fixed(key: &Vec<u8>, hash: &Vec<u8>) -> Vec<u8> {
+    let empty: Vec<u8> = Vec::new();
+    if key.len() != 32 || hash.len() != 32 {
+        return Vec::new();
+    }
+    let k = p256_rfc6979_nonce(key, hash);
+    let gx = p256_gx_limbs();
+    let gy = p256_gy_limbs();
+    let z1 = p256_one();
+    let (rx, ry, rz) = p256_scalar_mult(&k, &gx, &gy, &z1);
+    if p256_is_zero(&rz) {
+        return Vec::new();
+    }
+    let (ax, _ay) = p256_to_affine(&rx, &ry, &rz);
+    // buffers: r, z, d, rd, zrd, kinv, s, tmp (2x16 limbs)
+    let mut bufs: [u64; 160] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const bufs[0]) as usize };
+    let r = bp;
+    let z = bp + 128;
+    let d = bp + 256;
+    let rd = bp + 384;
+    let zrd = bp + 512;
+    let kinv = bp + 640;
+    let sbuf = bp + 768;
+    let tmp = bp + 896;
+    // r = ax mod n (ax is 32-byte big-endian)
+    mn_from_bytes(r, &ax);
+    if mn_is_zero(r) {
+        return Vec::new();
+    }
+    mn_from_bytes(z, hash);
+    mn_from_bytes(d, key);
+    mn_mul(rd, r, d, tmp);
+    mn_add(zrd, z, rd);
+    let mut kb: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let kbp: usize = unsafe { (&raw const kb[0]) as usize };
+    mn_from_bytes(kbp, &k);
+    mn_invert(kinv, kbp, tmp);
+    mn_mul(sbuf, kinv, zrd, tmp);
+    if mn_is_zero(sbuf) {
+        return Vec::new();
+    }
+    let mut out = mn_to_bytes(r);
+    let sb = mn_to_bytes(sbuf);
+    let mut j: i32 = 0;
+    while j < 32 {
+        out.push(sb[j]);
+        j += 1;
+    }
+    out
+}
+
+fn run() {
+    // entropy source report
+    let rbuf = scratch() + 6144;
+    let _r = sys_call(SYS_GETRANDOM, rbuf, 8, 0);
+    let cfg = scratch() + 4096;
+    if netcfg_get(cfg) == 0 {
+        let src = read_u64(cfg + 64);
+        if src == 1 {
+            print_str("HTTPS entropy=rdrand\r\n");
+        } else {
+            print_str("HTTPS entropy=fallback-xorshift WARNING weak entropy (no RDRAND)\r\n");
+        }
+    }
+    let (key, cert) = load_or_make_cert();
+    if key.len() != 32 || cert.len() == 0 {
+        print_str("HTTPS cert failed\r\n");
+        exit(1);
+    }
+    let ls = sys_call(SYS_SOCKET, 2, 1, 0);
+    if ls < 0 {
+        print_str("HTTPS socket failed\r\n");
+        exit(1);
+    }
+    if sys_call(SYS_LISTEN, ls as usize, 443, 0) != 0 {
+        print_str("HTTPS listen 443 failed\r\n");
+        exit(1);
+    }
+    print_str("HTTPS listening on 443\r\n");
+    // One connection per process: the Ferra bump allocator
+    // never reuses the Vec allocations of a TLS handshake, so
+    // a long-lived httpsd would exhaust its heap. The
+    // supervisor restarts it (cert/key reload from disk).
+    let mut child: i64 = -11;
+    while child < 0 {
+        child = sys_call(SYS_ACCEPT, ls as usize, 0, 0);
+        if child < 0 {
+            sleep_ms(100);
+        }
+    }
+    let ok = handle_client(child as usize, &cert, &key);
+    if !ok {
+        print_str("HTTPS connection failed\r\n");
+    }
+    let _c = sys_call(SYS_SOCK_CLOSE, child as usize, 0, 0);
+    exit(0);
+}
+
+fn main() {
+    let mut buf: [u64; 1024];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    init_scratch(bp);
+    run();
+}

@@ -12,7 +12,7 @@
 // Design notes (see F8.md for the full decisions):
 //   - No `static` exists in Ferra (no mutable globals), so the
 //     main task and its handler threads share state through the
-//     F8 shared region at 0x2201000 (control block + one 2048-byte
+//     F8 shared region at 0x6001000 (control block + one 2048-byte
 //     buffer per connection slot), mapped user RW by the kernel.
 //   - No keep-alive: one request per connection, then close.
 //   - Responses are sent with the F7 one-in-flight-segment rule in
@@ -47,12 +47,12 @@ const OPEN_READ: usize = 0;
 const ERR_EAGAIN_NEG: i64 = -11;
 
 // ---- F8 shared region (mirrors kernel/main.fer) ----
-const SH_BASE: usize = 35655680; // 0x2201000
+const SH_BASE: usize = 100667392; // 0x6001000
 const SH_LISTEN: usize = 0; // listen socket index + 1 (0 = not listening)
 const SH_PORT: usize = 1; // configured port
 const SH_ROOT_LEN: usize = 2; // root path length (bytes)
 const SH_ROOT: usize = 3; // root path bytes (words 3..10, max 64)
-const SH_ROOT_PTR: usize = 35655704; // SH_BASE + SH_ROOT * 8
+const SH_ROOT_PTR: usize = 100667416; // SH_BASE + SH_ROOT * 8
 const SH_REQS: usize = 11; // requests served so far
 const SH_MAP: usize = 16; // task id -> slot + 1 (words 16..31, 0 = unassigned)
 const SH_SLOT_SOCK: usize = 32; // slot -> child socket + 1 (words 32..38, 0 = free)
@@ -1738,7 +1738,12 @@ fn httpd_conn(id: usize) {
         sys_exit(1);
     }
     let sock = sv - 1;
-    let buf = SH_BASE + 4096 + slot * 4096 + 4096;
+    // Slot buffer: page 1 + slot of the shared region. (Phase
+    // A: this was SH_BASE + 4096 + slot*4096 + 4096, one page
+    // too far — slot 6 landed one page past the 8-page region,
+    // on a kernel-only page, so the 7th concurrent connection
+    // could never be served.)
+    let buf = SH_BASE + 4096 + slot * 4096;
     // Scratch lives in the slot page above the 2048-byte request/
     // response buffer (the page is 4096 bytes; nothing else uses
     // the top half): needle 16, method 16, path 128, name 64,
@@ -2089,6 +2094,10 @@ fn serve_request(sock: usize, buf: usize, n: usize, body_off: usize, mp: usize, 
 // the request path; np is the needle scratch; ep is the 128-byte
 // error-body scratch; fpp is the 192-byte fs-path scratch
 // (root + path, NUL-terminated).
+// Static files under the document root. This also serves
+// ACME HTTP-01 challenges: /.well-known/acme-challenge/<token>
+// maps to <root>/.well-known/acme-challenge/<token> (Phase D;
+// see PHASE-D.md for what a full ACME client still needs).
 fn serve_static(sock: usize, buf: usize, pp: usize, path_len: usize, np: usize, ep: usize, fpp: usize) -> usize {
     let rl = sh_get(SH_ROOT_LEN);
     let mut flen: usize = 0;
@@ -2186,20 +2195,43 @@ fn main() {
         let c = sys_accept(ls);
         if c >= 0 {
             let ci = c as usize;
+            // Phase A: a full slot table or a failed spawn is
+            // usually transient — the previous round's handler
+            // threads are still exiting / being reaped (task
+            // slots recycle on a grace timer). Retry for up to
+            // ~2 s instead of closing the accepted connection
+            // at once (the old code answered back-to-back
+            // bursts with an empty reply). While we wait, the
+            // kernel buffers further connections.
             let mut slot: usize = MAX_SLOTS;
-            let mut k: usize = 0;
-            while k < MAX_SLOTS {
-                if sh_get(SH_SLOT_SOCK + k) == 0 {
-                    slot = k;
-                    break;
+            let mut stries: usize = 0;
+            while slot >= MAX_SLOTS && stries < 100 {
+                let mut k: usize = 0;
+                while k < MAX_SLOTS {
+                    if sh_get(SH_SLOT_SOCK + k) == 0 {
+                        slot = k;
+                        break;
+                    }
+                    k += 1;
                 }
-                k += 1;
+                if slot >= MAX_SLOTS {
+                    stries += 1;
+                    sys_sleep(20);
+                }
             }
             if slot >= MAX_SLOTS {
                 let _c2 = sys_sock_close(ci);
             } else {
                 sh_set(SH_SLOT_SOCK + slot, ci + 1);
-                let tid = sys_spawn(httpd_conn_addr());
+                let mut tid: i64 = 0;
+                let mut ttries: usize = 0;
+                while tid <= 0 && ttries < 100 {
+                    tid = sys_spawn(httpd_conn_addr());
+                    if tid <= 0 {
+                        ttries += 1;
+                        sys_sleep(20);
+                    }
+                }
                 if tid <= 0 {
                     sh_set(SH_SLOT_SOCK + slot, 0);
                     let _c3 = sys_sock_close(ci);

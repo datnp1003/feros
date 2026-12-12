@@ -1,0 +1,163 @@
+// desktop — the FerOS Desktop shell client (Phase E).
+// This is the Ferra ui-demo program (packages/ui-demo) running
+// on FerOS: same widget tree (taskbar, launcher with three apps,
+// one window with label/button/text-input/list/scroll-view),
+// rendered with the vendored ui toolkit into a software
+// framebuffer, copied into the display server's shared
+// framebuffer, presented with Damage. Mouse/Key protocol
+// messages drive desktop_click/drag/release/key exactly as the
+// Linux demo's simulated click did. Differences from ui-demo:
+// 1024x768 (the FerOS scanout) instead of 1024x640, built-in
+// theme only (no theme file), and it runs until the display
+// server goes away (pipe EOF) instead of dumping PPMs.
+
+fn present(fb: &Fb, win: usize) {
+    let shm = disp_shm_va();
+    // Two pixels per u64 store (w*h is even for both clients).
+    let total = (fb.w * fb.h) as usize;
+    let mut i: usize = 0;
+    while i + 1 < total {
+        let pair = (fb.px[i as i32] as u64)
+            | ((fb.px[(i + 1) as i32] as u64) << 32);
+        write_u64(shm + i * 4, pair);
+        i += 2;
+    }
+    if i < total {
+        write_u32(shm + i * 4, fb.px[i as i32]);
+    }
+    let _d = disp_damage(win, 0, 0, 1024, 768);
+}
+
+fn main() {
+    // Scratch buffer on the heap, kept alive for all of main:
+    // a stack array here gets its slots reused by the compiler
+    // for later locals (the display state in scratch+4096 was
+    // overwritten by ui struct fields; same failure as the
+    // display server's fb local). Heap storage cannot alias.
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    if disp_connect(1024, 768) != 0 {
+        print_str("desktop: cannot connect to display server\r\n");
+        exit(1);
+    }
+    let win = disp_create_window(0, 0, 1024, 768, "FerOS Desktop");
+    if win < 0 {
+        print_str("desktop: create window failed\r\n");
+        exit(1);
+    }
+    print_str("desktop: connected, window up\r\n");
+
+    let theme = theme_default();
+    let font = font_default();
+    let mut ui = ui_new();
+    let mut d = desktop_new(&mut ui, 1024, 768, false);
+    desktop_add_app(&mut d, &mut ui, "Files");
+    desktop_add_app(&mut d, &mut ui, "Terminal");
+    desktop_add_app(&mut d, &mut ui, "Settings");
+    let dwin = desktop_open_window(&mut d, &mut ui, "Ferra UI", 120, 70, 460, 340);
+    let heading = ui_add_label(&mut ui, dwin, 16, 14, "Hello, Ferra desktop");
+    ui_set_text_scale(&mut ui, heading, 2);
+    let label = ui_add_label(&mut ui, dwin, 16, 48, "Clicks: 0");
+    let btn = ui_add_button(&mut ui, dwin, 16, 72, 160, 36, "Click me");
+    ui_set_text_scale(&mut ui, btn, 2);
+    ui_add_text_input(&mut ui, dwin, 16, 122, 260, "type here");
+    let list = ui_add_list(&mut ui, dwin, 16, 160, 200, 108);
+    ui_add_list_item(&mut ui, list, "Documents");
+    ui_add_list_item(&mut ui, list, "Pictures");
+    ui_add_list_item(&mut ui, list, "Music");
+    ui_add_list_item(&mut ui, list, "Downloads");
+    let scroll = ui_add_scroll_view(&mut ui, dwin, 232, 160, 200, 108);
+    let mut i: i32 = 0;
+    while i < 10 {
+        ui_add_label(&mut ui, scroll, 6, i * 18 + 4, "scroll row");
+        i += 1;
+    }
+    ui_scroll(&mut ui, scroll, 36);
+
+    let mut fb = fb_new(1024, 768);
+    desktop_draw(&d, &ui, &mut fb, &font, &theme);
+    present(&fb, win as usize);
+    print_str("desktop: first frame presented hash=");
+    print_num(fb_hash(&fb) as usize);
+    print_str("\r\n");
+
+    let mut clicks: usize = 0;
+    // Message buffer on the heap (stack arrays alias locals).
+    let mut msg_vec: Vec<u64> = Vec::new();
+    let mut mi: usize = 0;
+    while mi < 128 {
+        msg_vec.push(0u64);
+        mi += 1;
+    }
+    let msg: usize = unsafe { (&raw const msg_vec[0]) as usize };
+    loop {
+        let op = disp_poll(msg);
+        if op < 0 {
+            print_str("desktop: display server gone, exiting\r\n");
+            exit(0);
+        }
+        if op == 0 {
+            sleep_ms(10);
+            continue;
+        }
+        let mut redraw = false;
+        if op == 8 {
+            // Mouse: u32 win, i16 x, i16 y, u8 buttons, u8 kind.
+            let x = get_i16(msg, 5) as i32;
+            let y = get_i16(msg, 7) as i32;
+            let kind = peek(msg, 10) as usize;
+            if kind == 1 {
+                let hit = desktop_click(&mut d, &mut ui, x, y);
+                if hit == btn {
+                    clicks += 1;
+                    // "Clicks: N" for N < 10 (gate clicks once).
+                    let tbuf = scratch() + 2048;
+                    let _n = buf_put_str(tbuf, 0, "Clicks: ");
+                    poke(tbuf, 8, (48usize + (clicks % 10)) as u8);
+                    poke(tbuf, 9, 0u8);
+                    // ui_set_text takes &str; build via match on
+                    // the count the demo way for small counts.
+                    if clicks == 1 {
+                        ui_set_text(&mut ui, label, "Clicks: 1");
+                    } else if clicks == 2 {
+                        ui_set_text(&mut ui, label, "Clicks: 2");
+                    } else if clicks == 3 {
+                        ui_set_text(&mut ui, label, "Clicks: 3");
+                    } else {
+                        ui_set_text(&mut ui, label, "Clicks: many");
+                    }
+                    print_str("desktop: button clicked count=");
+                    print_num(clicks);
+                    print_str("\r\n");
+                }
+                redraw = true;
+            } else if kind == 0 {
+                desktop_drag(&mut d, &mut ui, x, y);
+                redraw = true;
+            } else if kind == 2 {
+                desktop_release(&mut d, &mut ui);
+                redraw = true;
+            }
+        } else if op == 9 {
+            // Key: u32 win, u32 keycode, u8 kind.
+            let key = get_u32(msg, 5);
+            if key >= 32 && key < 127 {
+                let _h = desktop_key(&mut d, &mut ui, key as u8 as char);
+                redraw = true;
+            }
+        } else if op == 10 {
+            print_str("desktop: close requested, exiting\r\n");
+            exit(0);
+        }
+        if redraw {
+            desktop_draw(&d, &ui, &mut fb, &font, &theme);
+            present(&fb, win as usize);
+        }
+    }
+}

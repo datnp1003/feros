@@ -1,0 +1,126 @@
+// gui-apps — a second display-server client (Phase E): a
+// 360x240 window above the desktop shell, drawn with the
+// vendored ui toolkit primitives (fb/font/theme). Client-side
+// decorations: it draws its own title bar and close box; the
+// button increments a counter; the close box exits the app
+// (the server then removes the window). Proves multi-client
+// compositing, focus routing and per-client shared framebuffers
+// beyond the single full-screen shell client.
+
+const WIN_W: i32 = 360;
+const WIN_H: i32 = 240;
+
+fn draw(fb: &mut Fb, font: &Font, theme: &Theme, clicks: usize) {
+    fb_clear(&mut *fb, theme.window_bg);
+    // Title bar + close box.
+    fb_fill_rect(&mut *fb, 0, 0, WIN_W, 28, theme.title_bg);
+    fb_text(&mut *fb, font, 10, 10, "Ferra Notes", theme.title_fg, 1);
+    fb_fill_rect(&mut *fb, WIN_W - 24, 4, 20, 20, theme.button_bg_pressed);
+    fb_text(&mut *fb, font, WIN_W - 18, 10, "x", theme.title_fg, 1);
+    fb_text(&mut *fb, font, 16, 48, "Second client window", theme.text_fg, 1);
+    fb_text(&mut *fb, font, 16, 72, "on the display server.", theme.text_fg, 1);
+    // Button.
+    fb_fill_rect(&mut *fb, 16, 110, 160, 36, theme.button_bg);
+    fb_rect(&mut *fb, 16, 110, 160, 36, theme.button_border);
+    fb_text(&mut *fb, font, 32, 124, "Press me", theme.button_fg, 1);
+    // Counter.
+    if clicks == 0 {
+        fb_text(&mut *fb, font, 16, 170, "Presses: 0", theme.text_fg, 2);
+    } else if clicks == 1 {
+        fb_text(&mut *fb, font, 16, 170, "Presses: 1", theme.text_fg, 2);
+    } else if clicks == 2 {
+        fb_text(&mut *fb, font, 16, 170, "Presses: 2", theme.text_fg, 2);
+    } else {
+        fb_text(&mut *fb, font, 16, 170, "Presses: many", theme.text_fg, 2);
+    }
+}
+
+fn present(fb: &Fb, win: usize) {
+    let shm = disp_shm_va();
+    // Two pixels per u64 store (w*h is even for both clients).
+    let total = (fb.w * fb.h) as usize;
+    let mut i: usize = 0;
+    while i + 1 < total {
+        let pair = (fb.px[i as i32] as u64)
+            | ((fb.px[(i + 1) as i32] as u64) << 32);
+        write_u64(shm + i * 4, pair);
+        i += 2;
+    }
+    if i < total {
+        write_u32(shm + i * 4, fb.px[i as i32]);
+    }
+    let _d = disp_damage(win, 0, 0, WIN_W as usize, WIN_H as usize);
+}
+
+fn main() {
+    // Scratch buffer on the heap, kept alive for all of main:
+    // a stack array here gets its slots reused by the compiler
+    // for later locals (the display state in scratch+4096 was
+    // overwritten by ui struct fields; same failure as the
+    // display server's fb local). Heap storage cannot alias.
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    if disp_connect(WIN_W as usize, WIN_H as usize) != 0 {
+        print_str("gui-apps: cannot connect to display server\r\n");
+        exit(1);
+    }
+    let win = disp_create_window(600, 430, WIN_W as usize, WIN_H as usize, "Ferra Notes");
+    if win < 0 {
+        print_str("gui-apps: create window failed\r\n");
+        exit(1);
+    }
+    print_str("gui-apps: window up\r\n");
+    let theme = theme_default();
+    let font = font_default();
+    let mut gfb = fb_new(WIN_W, WIN_H);
+    let mut clicks: usize = 0;
+    draw(&mut gfb, &font, &theme, clicks);
+    present(&gfb, win as usize);
+
+    // Message buffer on the heap (stack arrays alias locals).
+    let mut msg_vec: Vec<u64> = Vec::new();
+    let mut mi: usize = 0;
+    while mi < 128 {
+        msg_vec.push(0u64);
+        mi += 1;
+    }
+    let msg: usize = unsafe { (&raw const msg_vec[0]) as usize };
+    loop {
+        let op = disp_poll(msg);
+        if op < 0 {
+            print_str("gui-apps: display server gone, exiting\r\n");
+            exit(0);
+        }
+        if op == 0 {
+            sleep_ms(10);
+            continue;
+        }
+        if op == 8 {
+            let x = get_i16(msg, 5) as i32;
+            let y = get_i16(msg, 7) as i32;
+            let kind = peek(msg, 10) as usize;
+            if kind == 1 {
+                if x >= WIN_W - 24 && x < WIN_W - 4 && y >= 4 && y < 24 {
+                    print_str("gui-apps: close box, exiting\r\n");
+                    exit(0);
+                }
+                if x >= 16 && x < 176 && y >= 110 && y < 146 {
+                    clicks += 1;
+                    print_str("gui-apps: button pressed count=");
+                    print_num(clicks);
+                    print_str("\r\n");
+                    draw(&mut gfb, &font, &theme, clicks);
+                    present(&gfb, win as usize);
+                }
+            }
+        } else if op == 10 {
+            exit(0);
+        }
+    }
+}

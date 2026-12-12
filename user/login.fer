@@ -1,0 +1,395 @@
+// login.fer — FerOS user program (Phase C).
+//
+// ---- shared FerOS user-space prelude (Phase C) ----
+// Syscalls: int 128, number in rax, args rdi/rsi/rdx, result rax.
+// Buffers are packed byte buffers addressed by usize (Ferra
+// [u8; N] elements are 8-byte slots, so programs poke/peek).
+
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_READ: usize = 2;
+const SYS_SPAWN: usize = 3;
+const SYS_YIELD: usize = 4;
+const SYS_SLEEP: usize = 5;
+const SYS_OPEN: usize = 8;
+const SYS_CLOSE: usize = 9;
+const SYS_MKDIR: usize = 10;
+const SYS_LIST: usize = 11;
+const SYS_EXEC: usize = 12;
+const SYS_WAIT: usize = 13;
+const SYS_TICKS: usize = 21;
+const SYS_GETUID: usize = 22;
+const SYS_SETUID: usize = 23;
+const SYS_CHMOD: usize = 24;
+const SYS_CHOWN: usize = 25;
+const SYS_UNLINK: usize = 26;
+const SYS_AUTH: usize = 27;
+const SYS_SETPASS: usize = 28;
+const SYS_FW_RELOAD: usize = 29;
+const SYS_TIME: usize = 30;
+const SYS_HALT: usize = 31;
+const SYS_EXEC_AS: usize = 32;
+const SYS_STAT: usize = 34;
+
+const OPEN_READ: usize = 0;
+const OPEN_WRITE: usize = 1;
+const OPEN_RDWR: usize = 2;
+const OPEN_CREAT: usize = 64;
+const OPEN_TRUNC: usize = 512;
+const OPEN_APPEND: usize = 1024;
+
+const ARGV_PAGE: usize = 100663296; // 0x6000000
+
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+fn poke(p: usize, i: usize, v: u8) {
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn peek(p: usize, i: usize) -> u8 {
+    unsafe { (p as *const u8).offset(i as isize).read() }
+}
+
+fn read_u64(p: usize) -> u64 {
+    unsafe { (p as *const u64).read() }
+}
+
+fn write_u64(p: usize, v: u64) {
+    unsafe {
+        (p as *mut u64).write(v);
+    }
+}
+
+// Scratch buffer (8 KiB on main's stack); its address is kept
+// in a spare argv-page slot so prelude helpers can find it.
+// main must call init_scratch() first.
+fn init_scratch(p: usize) {
+    write_u64(ARGV_PAGE + 2048, p as u64);
+}
+
+fn scratch() -> usize {
+    read_u64(ARGV_PAGE + 2048) as usize
+}
+
+fn print_buf(p: usize, len: usize) {
+    let mut done: usize = 0;
+    while done < len {
+        let n = sys_call(SYS_WRITE, 1, p + done, len - done);
+        if n <= 0 {
+            break;
+        }
+        done += n as usize;
+    }
+}
+
+fn print_str(s: &str) {
+    let buf = scratch() + 6144;
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        poke(buf, i, s[i] as u8);
+        i += 1;
+    }
+    print_buf(buf, i);
+}
+
+fn print_num(n: usize) {
+    let buf = scratch() + 6400;
+    if n == 0 {
+        poke(buf, 0, 48u8);
+        print_buf(buf, 1);
+        return;
+    }
+    let mut digits: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let dp: usize = unsafe { (&raw const digits[0]) as usize };
+    let mut len: usize = 0;
+    let mut v = n;
+    while v > 0 {
+        poke(dp, len, (48usize + (v % 10)) as u8);
+        v = v / 10;
+        len += 1;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        poke(buf, i, peek(dp, len - 1 - i));
+        i += 1;
+    }
+    print_buf(buf, len);
+}
+
+fn print_i64(n: i64) {
+    if n < 0 {
+        print_str("-");
+        print_num((0i64 - n) as usize);
+    } else {
+        print_num(n as usize);
+    }
+}
+
+fn buf_len(p: usize) -> usize {
+    let mut n: usize = 0;
+    while peek(p, n) != 0u8 {
+        n += 1;
+    }
+    n
+}
+
+// Copy str into buf at off, NUL-terminate, return new offset.
+fn buf_put_str(p: usize, off: usize, s: &str) -> usize {
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        poke(p, off + i, s[i] as u8);
+        i += 1;
+    }
+    poke(p, off + i, 0u8);
+    off + i
+}
+
+fn buf_put_buf(p: usize, off: usize, src: usize, len: usize) -> usize {
+    let mut i: usize = 0;
+    while i < len {
+        poke(p, off + i, peek(src, i));
+        i += 1;
+    }
+    poke(p, off + i, 0u8);
+    off + i
+}
+
+fn buf_eq_str(p: usize, len: usize, s: &str) -> bool {
+    if len != s.len() as usize {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        if peek(p, i) != s[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_num(p: usize, len: usize) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < len {
+        let b = peek(p, i);
+        if b < 48u8 || b > 57u8 {
+            break;
+        }
+        n = n * 10 + (b - 48u8) as usize;
+        i += 1;
+    }
+    n
+}
+
+fn argc() -> usize {
+    let n = read_u64(ARGV_PAGE) as usize;
+    if n > 16 {
+        return 16;
+    }
+    n
+}
+
+fn argv_ptr(i: usize) -> usize {
+    read_u64(ARGV_PAGE + 8 + i * 8) as usize
+}
+
+// Read a line from the console into buf (NUL-terminated),
+// echoing when `echo` is true. Returns length without newline.
+fn read_line(buf: usize, max: usize, echo: bool) -> usize {
+    let mut len: usize = 0;
+    loop {
+        let mut ch: [u64; 1] = [0u64];
+        let cp: usize = unsafe { (&raw const ch[0]) as usize };
+        let n = sys_call(SYS_READ, 0, cp, 1);
+        if n <= 0 {
+            sys_call(SYS_SLEEP, 10, 0, 0);
+            continue;
+        }
+        let b = peek(cp, 0);
+        if b == 10u8 || b == 13u8 {
+            if echo {
+                print_str("\r\n");
+            }
+            poke(buf, len, 0u8);
+            return len;
+        }
+        if b == 8u8 || b == 127u8 {
+            if len > 0 {
+                len -= 1;
+                if echo {
+                    let bs = scratch() + 6912; poke(bs, 0, 8u8); poke(bs, 1, 32u8); poke(bs, 2, 8u8); print_buf(bs, 3);
+                }
+            }
+            continue;
+        }
+        if len + 1 < max {
+            poke(buf, len, b);
+            len += 1;
+            if echo {
+                print_buf(cp, 1);
+            }
+        }
+    }
+}
+
+// Open path (packed, NUL-terminated) — returns fd or errno.
+fn open_path(path: usize, flags: usize) -> i64 {
+    // VFS lock contention returns EAGAIN; retry briefly.
+    let mut tries: usize = 0;
+    loop {
+        let r = sys_call(SYS_OPEN, path, flags, 0);
+        if r != -11 || tries > 200 {
+            return r;
+        }
+        tries += 1;
+        sys_call(SYS_SLEEP, 10, 0, 0);
+    }
+}
+
+fn open_str(path: &str, flags: usize) -> i64 {
+    let buf = scratch() + 6656;
+    let _n = buf_put_str(buf, 0, path);
+    open_path(buf, flags)
+}
+
+// Read whole file into buf; returns length or negative errno.
+fn read_file(path: &str, buf: usize, max: usize) -> i64 {
+    let fd = open_str(path, OPEN_READ);
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    loop {
+        if done >= max {
+            break;
+        }
+        let n = sys_call(SYS_READ, fd as usize, buf + done, max - done);
+        if n < 0 {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return n;
+        }
+        if n == 0 {
+            break;
+        }
+        done += n as usize;
+    }
+    let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+    done as i64
+}
+
+// Write whole file (truncate/create). mode applies on create.
+fn write_file(path: &str, buf: usize, len: usize, mode: usize) -> i64 {
+    let pbuf = scratch() + 6656;
+    let _n = buf_put_str(pbuf, 0, path);
+    let fd = sys_call(
+        SYS_OPEN,
+        pbuf,
+        OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC,
+        mode,
+    );
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    while done < len {
+        let n = sys_call(SYS_WRITE, fd as usize, buf + done, len - done);
+        if n <= 0 {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return n;
+        }
+        done += n as usize;
+    }
+    sys_call(SYS_CLOSE, fd as usize, 0, 0)
+}
+
+fn my_uid() -> usize {
+    let r = sys_call(SYS_GETUID, 0, 0, 0);
+    (r as usize) & 4294967295
+}
+
+fn my_gid() -> usize {
+    let r = sys_call(SYS_GETUID, 0, 0, 0);
+    (r as usize) >> 32
+}
+
+fn exit(code: usize) {
+    sys_call(SYS_EXIT, code, 0, 0);
+    loop {
+        sys_call(SYS_SLEEP, 1000, 0, 0);
+    }
+}
+
+// ---- /bin/login: console login (Phase C) ----
+// Prompts for username/password, verifies via SYS_AUTH (the
+// kernel checks /etc/shadow; login never reads it), drops to
+// that uid/gid with SYS_SETUID, execs /bin/sh and waits. On
+// logout it prompts again — after dropping privileges it can
+// still authenticate the next user, because SYS_AUTH + the
+// one-shot TA_AUTH grant is the only setuid path.
+
+fn run() {
+    let user = scratch();
+    let pass = scratch() + 256;
+    loop {
+        print_str("\r\nFerOS login: ");
+        let ulen = read_line(user, 64, true);
+        if ulen == 0 {
+            continue;
+        }
+        print_str("Password: ");
+        let plen = read_line(pass, 128, false);
+        print_str("\r\n");
+        if plen == 0 {
+            print_str("Login incorrect\r\n");
+            continue;
+        }
+        let r = sys_call(SYS_AUTH, user, pass, 0);
+        if r < 0 {
+            print_str("Login incorrect\r\n");
+            sys_call(SYS_SLEEP, 1000, 0, 0);
+            continue;
+        }
+        let uid = (r as usize) & 4294967295;
+        let gid = (r as usize) >> 32;
+        let sr = sys_call(SYS_SETUID, uid, gid, 0);
+        if sr < 0 {
+            print_str("login: setuid failed\r\n");
+            continue;
+        }
+        print_str("Welcome, ");
+        print_buf(user, ulen);
+        print_str(" (uid=");
+        print_num(uid);
+        print_str(")\r\n");
+        let path = scratch() + 512;
+        let _n = buf_put_str(path, 0, "/bin/sh");
+        let argv = scratch() + 640;
+        write_u64(argv, path as u64);
+        let id = sys_call(SYS_EXEC, path, argv, 1);
+        if id < 0 {
+            print_str("login: cannot exec /bin/sh\r\n");
+        } else {
+            let _code = sys_call(SYS_WAIT, id as usize, 0, 0);
+        }
+        // Back to root for the next login? No: a non-root login
+        // process cannot regain root. It stays at the last
+        // user's uid and relies on SYS_AUTH for the next one.
+        // (Root login at boot is the only root session path.)
+    }
+}
+
+fn main() {
+    let mut buf: [u64; 1024];
+    let bp: usize = unsafe { (&raw const buf[1023]) as usize };
+    init_scratch(bp);
+    run();
+}

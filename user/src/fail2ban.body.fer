@@ -1,0 +1,247 @@
+// ---- /bin/fail2ban: auth-failure ban daemon (Phase D) ----
+// Watches /var/log/auth.log (written by sshd: "fail <ip>
+// <user> <epoch>" / "ok ..."). When an IP reaches maxretry
+// failures within findtime seconds it is banned for bantime
+// seconds via SYS_BAN; the kernel then silently drops its
+// inbound TCP SYNs and UDP. Config /etc/fail2ban.conf:
+//   maxretry=3
+//   findtime=600
+//   bantime=600
+// Manual unban: fw unban <ip>. Bans also expire in-kernel.
+// Console login failures have no source IP, so this applies
+// to network auth (SSH) only. The log is re-read each poll
+// (first 7000 bytes); rotation is out of scope.
+
+fn print_dec(v: usize) {
+    let buf = scratch() + 7680;
+    let mut tmp: [u64; 2] = [0u64, 0u64];
+    let tp: usize = unsafe { (&raw const tmp[0]) as usize };
+    let mut x = v;
+    let mut tl: usize = 0;
+    if x == 0 {
+        poke(tp, 0, 48u8);
+        tl = 1;
+    }
+    while x > 0 {
+        poke(tp, tl, (48usize + x % 10) as u8);
+        x = x / 10;
+        tl += 1;
+    }
+    let mut ti: usize = 0;
+    while ti < tl {
+        poke(buf, ti, peek(tp, tl - 1 - ti));
+        ti += 1;
+    }
+    print_buf(buf, tl);
+}
+
+fn cfg_value(buf: usize, len: usize, key: &str, default: usize) -> usize {
+    // find "key=" at line start
+    let mut i: usize = 0;
+    while i < len {
+        let mut line_start = i;
+        if i > 0 {
+            line_start = i;
+        }
+        let mut match_ok = true;
+        let mut k: usize = 0;
+        while k < (key.len() as usize) {
+            if line_start + k >= len || peek(buf, line_start + k) != key[k] as u8 {
+                match_ok = false;
+                break;
+            }
+            k += 1;
+        }
+        if match_ok && line_start + (key.len() as usize) < len
+            && peek(buf, line_start + (key.len() as usize)) == 61u8
+        {
+            let mut v: usize = 0;
+            let mut j = line_start + (key.len() as usize) + 1;
+            let mut any = false;
+            while j < len && peek(buf, j) >= 48u8 && peek(buf, j) <= 57u8 {
+                v = v * 10 + (peek(buf, j) - 48u8) as usize;
+                any = true;
+                j += 1;
+            }
+            if any {
+                return v;
+            }
+        }
+        // skip to next line
+        while i < len && peek(buf, i) != 10u8 {
+            i += 1;
+        }
+        i += 1;
+    }
+    default
+}
+
+fn log_line(action: &str, ip: usize, extra: usize) {
+    let buf = scratch() + 7168;
+    let mut off = buf_put_str(buf, 0, action);
+    off = buf_put_str(buf, off, " ");
+    off = buf_put_ip(buf, off, ip);
+    off = buf_put_str(buf, off, " bantime=");
+    // decimal extra
+    let mut tmp: [u64; 2] = [0u64, 0u64];
+    let tp: usize = unsafe { (&raw const tmp[0]) as usize };
+    let mut v = extra;
+    let mut tl: usize = 0;
+    if v == 0 {
+        poke(tp, 0, 48u8);
+        tl = 1;
+    }
+    while v > 0 {
+        poke(tp, tl, (48usize + v % 10) as u8);
+        v = v / 10;
+        tl += 1;
+    }
+    let mut ti: usize = 0;
+    while ti < tl {
+        poke(buf, off + ti, peek(tp, tl - 1 - ti));
+        ti += 1;
+    }
+    off += tl;
+    poke(buf, off, 10u8);
+    off += 1;
+    let _a = append_file("/var/log/fail2ban.log", buf, off);
+    print_buf(buf, off);
+}
+
+fn run() {
+    let cfgbuf = scratch() + 7168;
+    let cn = read_file("/etc/fail2ban.conf", cfgbuf, 500);
+    let mut maxretry: usize = 3;
+    let mut findtime: usize = 600;
+    let mut bantime: usize = 600;
+    if cn > 0 {
+        maxretry = cfg_value(cfgbuf, cn as usize, "maxretry", 3);
+        findtime = cfg_value(cfgbuf, cn as usize, "findtime", 600);
+        bantime = cfg_value(cfgbuf, cn as usize, "bantime", 600);
+    }
+    print_str("FAIL2BAN watching /var/log/auth.log maxretry=");
+    print_dec(maxretry);
+    print_str(" findtime=");
+    print_dec(findtime);
+    print_str(" bantime=");
+    print_dec(bantime);
+    print_str("\r\n");
+    // tracked bans: ip + expiry epoch, 16 slots
+    let mut ban_ip: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let mut ban_until: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    loop {
+        let now = time_now();
+        // expire tracked bans (kernel expiry is authoritative;
+        // this just logs and frees the slot)
+        let mut bi: usize = 0;
+        while bi < 16 {
+            if ban_ip[bi] != 0 && now >= ban_until[bi] as usize {
+                log_line("FAIL2BAN unban", ban_ip[bi] as usize, 0);
+                ban_ip[bi] = 0;
+            }
+            bi += 1;
+        }
+        let buf = scratch();
+        let n = read_file("/var/log/auth.log", buf, 7000);
+        if n > 0 {
+            let len = n as usize;
+            // collect distinct fail IPs with recent counts:
+            // two passes over the log per candidate IP found.
+            let mut i: usize = 0;
+            while i < len {
+                // line start: check "fail "
+                if i + 5 <= len && peek(buf, i) == 102u8 && peek(buf, i + 1) == 97u8
+                    && peek(buf, i + 2) == 105u8 && peek(buf, i + 3) == 108u8
+                    && peek(buf, i + 4) == 32u8
+                {
+                    // ip token
+                    let ip_start = i + 5;
+                    let mut ip_end = ip_start;
+                    while ip_end < len && peek(buf, ip_end) != 32u8 && peek(buf, ip_end) != 10u8 {
+                        ip_end += 1;
+                    }
+                    let ip = parse_ip(buf + ip_start, ip_end - ip_start);
+                    if ip != 0 {
+                        // count recent fails for this ip
+                        let mut count: usize = 0;
+                        let mut j: usize = 0;
+                        while j < len {
+                            if j + 5 <= len && peek(buf, j) == 102u8 && peek(buf, j + 1) == 97u8
+                                && peek(buf, j + 2) == 105u8 && peek(buf, j + 3) == 108u8
+                                && peek(buf, j + 4) == 32u8
+                            {
+                                let s2 = j + 5;
+                                let mut e2 = s2;
+                                while e2 < len && peek(buf, e2) != 32u8 && peek(buf, e2) != 10u8 {
+                                    e2 += 1;
+                                }
+                                if parse_ip(buf + s2, e2 - s2) == ip {
+                                    // epoch = last token on line
+                                    let mut le = e2;
+                                    while le < len && peek(buf, le) != 10u8 {
+                                        le += 1;
+                                    }
+                                    let mut ts = le;
+                                    while ts > e2 && peek(buf, ts - 1) != 32u8 {
+                                        ts -= 1;
+                                    }
+                                    let mut epoch: usize = 0;
+                                    let mut t = ts;
+                                    while t < le && peek(buf, t) >= 48u8 && peek(buf, t) <= 57u8 {
+                                        epoch = epoch * 10 + (peek(buf, t) - 48u8) as usize;
+                                        t += 1;
+                                    }
+                                    if epoch + findtime >= now {
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            while j < len && peek(buf, j) != 10u8 {
+                                j += 1;
+                            }
+                            j += 1;
+                        }
+                        if count >= maxretry {
+                            // already tracked?
+                            let mut tracked = false;
+                            let mut k: usize = 0;
+                            while k < 16 {
+                                if ban_ip[k] == ip as u64 {
+                                    tracked = true;
+                                }
+                                k += 1;
+                            }
+                            if !tracked {
+                                let r = sys_call(SYS_BAN, 0, ip, bantime);
+                                if r == 0 {
+                                    let mut k2: usize = 0;
+                                    while k2 < 16 {
+                                        if ban_ip[k2] == 0 {
+                                            ban_ip[k2] = ip as u64;
+                                            ban_until[k2] = (now + bantime) as u64;
+                                            break;
+                                        }
+                                        k2 += 1;
+                                    }
+                                    log_line("FAIL2BAN ban", ip, bantime);
+                                }
+                            }
+                        }
+                    }
+                }
+                while i < len && peek(buf, i) != 10u8 {
+                    i += 1;
+                }
+                i += 1;
+            }
+        }
+        sleep_ms(2000);
+    }
+}
+
+fn main() {
+    let mut buf: [u64; 1024];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    init_scratch(bp);
+    run();
+}

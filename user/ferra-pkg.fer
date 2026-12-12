@@ -1,0 +1,1148 @@
+// ferra-pkg.fer — FerOS package manager (Phase C).
+//
+// ---- shared FerOS user-space prelude (Phase C) ----
+// Syscalls: int 128, number in rax, args rdi/rsi/rdx, result rax.
+// Buffers are packed byte buffers addressed by usize (Ferra
+// [u8; N] elements are 8-byte slots, so programs poke/peek).
+
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_READ: usize = 2;
+const SYS_SPAWN: usize = 3;
+const SYS_YIELD: usize = 4;
+const SYS_SLEEP: usize = 5;
+const SYS_OPEN: usize = 8;
+const SYS_CLOSE: usize = 9;
+const SYS_MKDIR: usize = 10;
+const SYS_LIST: usize = 11;
+const SYS_EXEC: usize = 12;
+const SYS_WAIT: usize = 13;
+const SYS_TICKS: usize = 21;
+const SYS_GETUID: usize = 22;
+const SYS_SETUID: usize = 23;
+const SYS_CHMOD: usize = 24;
+const SYS_CHOWN: usize = 25;
+const SYS_UNLINK: usize = 26;
+const SYS_AUTH: usize = 27;
+const SYS_SETPASS: usize = 28;
+const SYS_FW_RELOAD: usize = 29;
+const SYS_TIME: usize = 30;
+const SYS_HALT: usize = 31;
+const SYS_EXEC_AS: usize = 32;
+const SYS_STAT: usize = 34;
+
+const OPEN_READ: usize = 0;
+const OPEN_WRITE: usize = 1;
+const OPEN_RDWR: usize = 2;
+const OPEN_CREAT: usize = 64;
+const OPEN_TRUNC: usize = 512;
+const OPEN_APPEND: usize = 1024;
+
+const ARGV_PAGE: usize = 100663296; // 0x6000000
+
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+fn poke(p: usize, i: usize, v: u8) {
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn peek(p: usize, i: usize) -> u8 {
+    unsafe { (p as *const u8).offset(i as isize).read() }
+}
+
+fn read_u64(p: usize) -> u64 {
+    unsafe { (p as *const u64).read() }
+}
+
+fn write_u64(p: usize, v: u64) {
+    unsafe {
+        (p as *mut u64).write(v);
+    }
+}
+
+// Scratch buffer (8 KiB on main's stack); its address is kept
+// in a spare argv-page slot so prelude helpers can find it.
+// main must call init_scratch() first.
+fn init_scratch(p: usize) {
+    write_u64(ARGV_PAGE + 2048, p as u64);
+}
+
+fn scratch() -> usize {
+    read_u64(ARGV_PAGE + 2048) as usize
+}
+
+fn print_buf(p: usize, len: usize) {
+    let mut done: usize = 0;
+    while done < len {
+        let n = sys_call(SYS_WRITE, 1, p + done, len - done);
+        if n <= 0 {
+            break;
+        }
+        done += n as usize;
+    }
+}
+
+fn print_str(s: &str) {
+    let buf = scratch() + 6144;
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        poke(buf, i, s[i] as u8);
+        i += 1;
+    }
+    print_buf(buf, i);
+}
+
+fn print_num(n: usize) {
+    let buf = scratch() + 6400;
+    if n == 0 {
+        poke(buf, 0, 48u8);
+        print_buf(buf, 1);
+        return;
+    }
+    let mut digits: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let dp: usize = unsafe { (&raw const digits[0]) as usize };
+    let mut len: usize = 0;
+    let mut v = n;
+    while v > 0 {
+        poke(dp, len, (48usize + (v % 10)) as u8);
+        v = v / 10;
+        len += 1;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        poke(buf, i, peek(dp, len - 1 - i));
+        i += 1;
+    }
+    print_buf(buf, len);
+}
+
+fn print_i64(n: i64) {
+    if n < 0 {
+        print_str("-");
+        print_num((0i64 - n) as usize);
+    } else {
+        print_num(n as usize);
+    }
+}
+
+fn buf_len(p: usize) -> usize {
+    let mut n: usize = 0;
+    while peek(p, n) != 0u8 {
+        n += 1;
+    }
+    n
+}
+
+// Copy str into buf at off, NUL-terminate, return new offset.
+fn buf_put_str(p: usize, off: usize, s: &str) -> usize {
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        poke(p, off + i, s[i] as u8);
+        i += 1;
+    }
+    poke(p, off + i, 0u8);
+    off + i
+}
+
+fn buf_put_buf(p: usize, off: usize, src: usize, len: usize) -> usize {
+    let mut i: usize = 0;
+    while i < len {
+        poke(p, off + i, peek(src, i));
+        i += 1;
+    }
+    poke(p, off + i, 0u8);
+    off + i
+}
+
+fn buf_eq_str(p: usize, len: usize, s: &str) -> bool {
+    if len != s.len() as usize {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        if peek(p, i) != s[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_num(p: usize, len: usize) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < len {
+        let b = peek(p, i);
+        if b < 48u8 || b > 57u8 {
+            break;
+        }
+        n = n * 10 + (b - 48u8) as usize;
+        i += 1;
+    }
+    n
+}
+
+fn argc() -> usize {
+    let n = read_u64(ARGV_PAGE) as usize;
+    if n > 16 {
+        return 16;
+    }
+    n
+}
+
+fn argv_ptr(i: usize) -> usize {
+    read_u64(ARGV_PAGE + 8 + i * 8) as usize
+}
+
+// Read a line from the console into buf (NUL-terminated),
+// echoing when `echo` is true. Returns length without newline.
+fn read_line(buf: usize, max: usize, echo: bool) -> usize {
+    let mut len: usize = 0;
+    loop {
+        let mut ch: [u64; 1] = [0u64];
+        let cp: usize = unsafe { (&raw const ch[0]) as usize };
+        let n = sys_call(SYS_READ, 0, cp, 1);
+        if n <= 0 {
+            sys_call(SYS_SLEEP, 10, 0, 0);
+            continue;
+        }
+        let b = peek(cp, 0);
+        if b == 10u8 || b == 13u8 {
+            if echo {
+                print_str("\r\n");
+            }
+            poke(buf, len, 0u8);
+            return len;
+        }
+        if b == 8u8 || b == 127u8 {
+            if len > 0 {
+                len -= 1;
+                if echo {
+                    let bs = scratch() + 6912; poke(bs, 0, 8u8); poke(bs, 1, 32u8); poke(bs, 2, 8u8); print_buf(bs, 3);
+                }
+            }
+            continue;
+        }
+        if len + 1 < max {
+            poke(buf, len, b);
+            len += 1;
+            if echo {
+                print_buf(cp, 1);
+            }
+        }
+    }
+}
+
+// Open path (packed, NUL-terminated) — returns fd or errno.
+fn open_path(path: usize, flags: usize) -> i64 {
+    // VFS lock contention returns EAGAIN; retry briefly.
+    let mut tries: usize = 0;
+    loop {
+        let r = sys_call(SYS_OPEN, path, flags, 0);
+        if r != -11 || tries > 200 {
+            return r;
+        }
+        tries += 1;
+        sys_call(SYS_SLEEP, 10, 0, 0);
+    }
+}
+
+fn open_str(path: &str, flags: usize) -> i64 {
+    let buf = scratch() + 6656;
+    let _n = buf_put_str(buf, 0, path);
+    open_path(buf, flags)
+}
+
+// Read whole file into buf; returns length or negative errno.
+fn read_file(path: &str, buf: usize, max: usize) -> i64 {
+    let fd = open_str(path, OPEN_READ);
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    loop {
+        if done >= max {
+            break;
+        }
+        let n = sys_call(SYS_READ, fd as usize, buf + done, max - done);
+        if n < 0 {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return n;
+        }
+        if n == 0 {
+            break;
+        }
+        done += n as usize;
+    }
+    let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+    done as i64
+}
+
+// Write whole file (truncate/create). mode applies on create.
+fn write_file(path: &str, buf: usize, len: usize, mode: usize) -> i64 {
+    let pbuf = scratch() + 6656;
+    let _n = buf_put_str(pbuf, 0, path);
+    let fd = sys_call(
+        SYS_OPEN,
+        pbuf,
+        OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC,
+        mode,
+    );
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    while done < len {
+        let mut chunk = len - done;
+        if chunk > 512 {
+            chunk = 512;
+        }
+        let n = sys_call(SYS_WRITE, fd as usize, buf + done, chunk);
+        if n <= 0 {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return n;
+        }
+        done += n as usize;
+    }
+    sys_call(SYS_CLOSE, fd as usize, 0, 0)
+}
+
+fn my_uid() -> usize {
+    let r = sys_call(SYS_GETUID, 0, 0, 0);
+    (r as usize) & 4294967295
+}
+
+fn my_gid() -> usize {
+    let r = sys_call(SYS_GETUID, 0, 0, 0);
+    (r as usize) >> 32
+}
+
+fn exit(code: usize) {
+    sys_call(SYS_EXIT, code, 0, 0);
+    loop {
+        sys_call(SYS_SLEEP, 1000, 0, 0);
+    }
+}
+
+fn sha256_rotr(x: u32, n: u32) -> u32 {
+    // Ferra u32 arithmetic does not wrap at 32 bits in
+    // codegen v0.1 (verified in QEMU), so mask explicitly.
+    (((x >> n) | (x << (32u32 - n))) & 4294967295u32)
+}
+
+fn sha256_add(a: u32, b: u32) -> u32 {
+    (a + b) & 4294967295u32
+}
+
+
+fn read_k(k: usize, t: usize) -> u32 {
+    unsafe { ((k + t * 8) as *const u64).read() as u32 }
+}
+
+fn sha256_build_k(k: usize) {
+    let vals: [u32; 64] = [
+        1116352408u32, 1899447441u32, 3049323471u32, 3921009573u32,
+        961987163u32, 1508970993u32, 2453635748u32, 2870763221u32,
+        3624381080u32, 310598401u32, 607225278u32, 1426881987u32,
+        1925078388u32, 2162078206u32, 2614888103u32, 3248222580u32,
+        3835390401u32, 4022224774u32, 264347078u32, 604807628u32,
+        770255983u32, 1249150122u32, 1555081692u32, 1996064986u32,
+        2554220882u32, 2821834349u32, 2952996808u32, 3210313671u32,
+        3336571891u32, 3584528711u32, 113926993u32, 338241895u32,
+        666307205u32, 773529912u32, 1294757372u32, 1396182291u32,
+        1695183700u32, 1986661051u32, 2177026350u32, 2456956037u32,
+        2730485921u32, 2820302411u32, 3259730800u32, 3345764771u32,
+        3516065817u32, 3600352804u32, 4094571909u32, 275423344u32,
+        430227734u32, 506948616u32, 659060556u32, 883997877u32,
+        958139571u32, 1322822218u32, 1537002063u32, 1747873779u32,
+        1955562222u32, 2024104815u32, 2227730452u32, 2361852424u32,
+        2428436474u32, 2756734187u32, 3204031479u32, 3329325298u32,
+    ];
+    let mut i: usize = 0;
+    while i < 64 {
+        unsafe {
+            ((k + i * 8) as *mut u64).write(vals[i] as u64);
+        }
+        i += 1;
+    }
+}
+
+fn sha256(buf: usize, len: usize, out: usize) {
+    let mut kbuf: [u64; 64];
+    let kp: usize = unsafe { (&raw const kbuf[63]) as usize };
+    sha256_build_k(kp);
+    sha256_k(buf, len, out, kp);
+}
+
+// SHA-256 of buf[0..len] -> out[0..32]. len must be <= 1056.
+fn sha256_k(buf: usize, len: usize, out: usize, k: usize) {
+    let mut h: [u32; 8] = [
+        1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32,
+        1359893119u32, 2600822924u32, 528734635u32, 1541459225u32,
+    ];
+    let mut w: [u32; 64] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    // Padded message on the stack (inputs here are <= 80
+    // bytes, so two blocks always suffice).
+    let mut msg: [u64; 140];
+    let mp: usize = unsafe { (&raw const msg[139]) as usize };
+    let mut i: usize = 0;
+    while i < len {
+        poke(mp, i, peek(buf, i));
+        i += 1;
+    }
+    poke(mp, len, 128u8);
+    let total = ((len + 9 + 63) / 64) * 64;
+    let mut z = len + 1;
+    while z < total {
+        poke(mp, z, 0u8);
+        z += 1;
+    }
+    let bitlen = len * 8;
+    let mut b: usize = 0;
+    while b < 8 {
+        poke(mp, total - 1 - b, ((bitlen >> (b * 8)) & 255) as u8);
+        b += 1;
+    }
+    let mut chunk: usize = 0;
+    while chunk < total {
+        let mut t: usize = 0;
+        while t < 16 {
+            let o = mp + chunk + t * 4;
+            w[t] = ((peek(o, 0) as u32) << 24u32)
+                | ((peek(o, 1) as u32) << 16u32)
+                | ((peek(o, 2) as u32) << 8u32)
+                | (peek(o, 3) as u32);
+            t += 1;
+        }
+        while t < 64 {
+            let x = w[t - 15];
+            let y = w[t - 2];
+            let s0 = sha256_rotr(x, 7u32) ^ sha256_rotr(x, 18u32) ^ (x >> 3u32);
+            let s1 = sha256_rotr(y, 17u32) ^ sha256_rotr(y, 19u32) ^ (y >> 10u32);
+            w[t] = sha256_add(sha256_add(w[t - 16], s0), sha256_add(w[t - 7], s1));
+            t += 1;
+        }
+        let mut a = h[0];
+        let mut bb = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+        t = 0;
+        while t < 64 {
+            let s1 = sha256_rotr(e, 6u32) ^ sha256_rotr(e, 11u32)
+                ^ sha256_rotr(e, 25u32);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = sha256_add(sha256_add(sha256_add(hh, s1), sha256_add(ch, read_k(k, t))), w[t]);
+            let s0 = sha256_rotr(a, 2u32) ^ sha256_rotr(a, 13u32)
+                ^ sha256_rotr(a, 22u32);
+            let maj = (a & bb) ^ (a & c) ^ (bb & c);
+            let t2 = sha256_add(s0, maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = sha256_add(d, t1);
+            d = c;
+            c = bb;
+            bb = a;
+            a = sha256_add(t1, t2);
+            t += 1;
+        }
+        h[0] = sha256_add(h[0], a);
+        h[1] = sha256_add(h[1], bb);
+        h[2] = sha256_add(h[2], c);
+        h[3] = sha256_add(h[3], d);
+        h[4] = sha256_add(h[4], e);
+        h[5] = sha256_add(h[5], f);
+        h[6] = sha256_add(h[6], g);
+        h[7] = sha256_add(h[7], hh);
+        chunk += 64;
+    }
+    i = 0;
+    while i < 8 {
+        poke(out, i * 4, (h[i] >> 24u32) as u8);
+        poke(out, i * 4 + 1, (h[i] >> 16u32) as u8);
+        poke(out, i * 4 + 2, (h[i] >> 8u32) as u8);
+        poke(out, i * 4 + 3, h[i] as u8);
+        i += 1;
+    }
+}
+
+
+// ---- /bin/ferra-pkg: package manager (Phase C) ----
+// .ferpkg bundle format (documented in PHASE-C.md):
+//   FERPKG1\n
+//   name=<name>\n
+//   version=<version>\n
+//   file=<path> <mode-octal> <uid> <gid> <size> <sha256hex>\n  (1..8)
+//   data\n
+//   <raw file bytes concatenated in manifest order>
+// The checksum is SHA-256 chained over 1024-byte chunks:
+//   h = SHA256(chunk0); h = SHA256(h || chunk_i) ...
+// (a single SHA-256 of the whole file when it fits one chunk
+// after the first is not used; the chaining is the format).
+// Installed db: /var/lib/ferra-pkg/<name>.db listing version
+// and owned files. Commands:
+//   ferra-pkg install <bundle>     (also upgrades in place)
+//   ferra-pkg upgrade <bundle>     (same as install)
+//   ferra-pkg remove <name>
+//   ferra-pkg list
+//   ferra-pkg kernel-install <a|b> <chunk-file>...  (A/B slot)
+//   ferra-pkg kernel-activate <a|b>
+//   ferra-pkg kernel-status
+//   ferra-pkg kernel-fail-next     (simulate a failed boot)
+
+const SYS_DISK_READ: usize = 6;
+const SYS_DISK_WRITE: usize = 7;
+const SLOT_A_SECTOR: usize = 16384;
+const SLOT_B_SECTOR: usize = 18432;
+const SLOT_SECTORS: usize = 2048;
+
+fn hex_val(b: u8) -> usize {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8) as usize;
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 97u8) as usize + 10;
+    }
+    999
+}
+
+// Chained SHA-256 of buf[0..len] -> out[0..32].
+fn pkg_hash(buf: usize, len: usize, out: usize) {
+    let stage = scratch() + 34176;
+    if len == 0 {
+        sha256(buf, 0, out);
+        return;
+    }
+    let mut off: usize = 0;
+    let mut first = true;
+    while off < len {
+        let mut chunk = len - off;
+        if chunk > 1024 {
+            chunk = 1024;
+        }
+        if first {
+            sha256(buf + off, chunk, out);
+            first = false;
+        } else {
+            let mut i: usize = 0;
+            while i < 32 {
+                poke(stage, i, peek(out, i));
+                i += 1;
+            }
+            i = 0;
+            while i < chunk {
+                poke(stage, i + 32, peek(buf, off + i));
+                i += 1;
+            }
+            sha256(stage, chunk + 32, out);
+        }
+        off += chunk;
+    }
+}
+
+fn hash_matches(buf: usize, len: usize, hex: usize) -> bool {
+    let out = scratch() + 35264;
+    pkg_hash(buf, len, out);
+    let mut i: usize = 0;
+    while i < 32 {
+        let hi = hex_val(peek(hex, i * 2));
+        let lo = hex_val(peek(hex, i * 2 + 1));
+        if hi > 15 || lo > 15 {
+            return false;
+        }
+        if peek(out, i) as usize != hi * 16 + lo {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// mkdir -p for the parent of path (packed).
+fn make_parents(path: usize) {
+    let tmp = scratch() + 37376;
+    let len = buf_len(path);
+    let mut i: usize = 1;
+    while i < len {
+        if peek(path, i) == 47u8 {
+            let mut q: usize = 0;
+            while q < i {
+                poke(tmp, q, peek(path, q));
+                q += 1;
+            }
+            poke(tmp, i, 0u8);
+            let _m = sys_call(SYS_MKDIR, tmp, 0, 0);
+        }
+        i += 1;
+    }
+}
+
+fn install_bundle(bundle_path: usize) -> bool {
+    // Bundle is read whole into the 32 KiB scratch buffer.
+    // Cap documented: bundle <= 24000 bytes in this
+    // implementation (larger packages need streaming).
+    let buf = scratch() + 8192;
+    let blen = read_file_ptr(bundle_path, buf, 24000);
+    if blen < 0 {
+        print_str("ferra-pkg: cannot read bundle\r\n");
+        return false;
+    }
+    let total = blen as usize;
+    // Parse header lines until "data".
+    let name = scratch() + 34048;
+    let version = scratch() + 34112;
+    poke(name, 0, 0u8);
+    poke(version, 0, 0u8);
+    // File table at scratch+32768: 8 entries x 160 bytes.
+    let table = scratch() + 32768;
+    let mut nfiles: usize = 0;
+    let mut pos: usize = 0;
+    let mut data_off: usize = 0;
+    let mut magic_ok = false;
+    while pos < total {
+        let mut eol = pos;
+        while eol < total && peek(buf, eol) != 10u8 {
+            eol += 1;
+        }
+        let llen = eol - pos;
+        if buf_eq_str(buf + pos, llen, "FERPKG1") {
+            magic_ok = true;
+        } else if buf_eq_str(buf + pos, llen, "data") {
+            data_off = eol + 1;
+            break;
+        } else if starts_with(buf + pos, llen, "name=") {
+            let _n = buf_put_buf(name, 0, buf + pos + 5, llen - 5);
+        } else if starts_with(buf + pos, llen, "version=") {
+            let _n = buf_put_buf(version, 0, buf + pos + 8, llen - 8);
+        } else if starts_with(buf + pos, llen, "file=") {
+            if nfiles >= 8 {
+                print_str("ferra-pkg: too many files\r\n");
+                return false;
+            }
+            if !parse_file_line(buf + pos + 5, llen - 5, table + nfiles * 160) {
+                print_str("ferra-pkg: bad file line\r\n");
+                return false;
+            }
+            nfiles += 1;
+        }
+        pos = eol + 1;
+    }
+    if !magic_ok || data_off == 0 || buf_len(name) == 0 || nfiles == 0 {
+        print_str("ferra-pkg: bad bundle\r\n");
+        return false;
+    }
+    // Verify sizes + checksums before writing anything.
+    let mut off = data_off;
+    let mut i: usize = 0;
+    while i < nfiles {
+        let e = table + i * 160;
+        let size = read_u64(e + 152) as usize;
+        if off + size > total {
+            print_str("ferra-pkg: truncated bundle\r\n");
+            return false;
+        }
+        if !hash_matches(buf + off, size, e + 64) {
+            print_str("ferra-pkg: checksum mismatch for ");
+            print_buf(e, buf_len(e));
+            print_str("\r\n");
+            return false;
+        }
+        off += size;
+        i += 1;
+    }
+    // Remove files owned by a previous version but not in this
+    // bundle (upgrade cleanup), then write files.
+    remove_stale(name, table, nfiles);
+    off = data_off;
+    i = 0;
+    while i < nfiles {
+        let e = table + i * 160;
+        let mode = read_u64(e + 128) as usize;
+        let uid = read_u64(e + 136) as usize;
+        let gid = read_u64(e + 144) as usize;
+        let size = read_u64(e + 152) as usize;
+        make_parents(e);
+        if write_file_ptr(e, buf + off, size, mode) < 0 {
+            print_str("ferra-pkg: cannot write ");
+            print_buf(e, buf_len(e));
+            print_str("\r\n");
+            return false;
+        }
+        let _c = sys_call(SYS_CHOWN, e, uid, gid);
+        let _m = sys_call(SYS_CHMOD, e, mode, 0);
+        off += size;
+        i += 1;
+    }
+    // Installed db.
+    let db = scratch() + 37376;
+    let mut doff = buf_put_str(db, 0, "/var/lib/ferra-pkg/");
+    doff = buf_put_buf(db, doff, name, buf_len(name));
+    doff = buf_put_str(db, doff, ".db");
+    let content = scratch() + 35328;
+    let mut coff = buf_put_str(content, 0, "name=");
+    coff = buf_put_buf(content, coff, name, buf_len(name));
+    coff = buf_put_str(content, coff, "\nversion=");
+    coff = buf_put_buf(content, coff, version, buf_len(version));
+    poke(content, coff, 10u8);
+    coff += 1;
+    i = 0;
+    while i < nfiles {
+        let e = table + i * 160;
+        coff = buf_put_str(content, coff, "file=");
+        coff = buf_put_buf(content, coff, e, buf_len(e));
+        poke(content, coff, 10u8);
+        coff += 1;
+        i += 1;
+    }
+    if write_file_ptr(db, content, coff, 420) < 0 {
+        print_str("ferra-pkg: cannot write db\r\n");
+        return false;
+    }
+    print_str("ferra-pkg: installed ");
+    print_buf(name, buf_len(name));
+    print_str(" ");
+    print_buf(version, buf_len(version));
+    print_str(" (");
+    print_num(nfiles);
+    print_str(" files)\r\n");
+    true
+}
+
+fn starts_with(p: usize, len: usize, prefix: &str) -> bool {
+    if len < prefix.len() as usize {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() as usize {
+        if peek(p, i) != prefix[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Parse "<path> <mode-oct> <uid> <gid> <size> <hex>" into a
+// 160-byte entry: path[64] at +0, hex[64] at +64, then words
+// mode/uid/gid/size at +128/+136/+144/+152.
+fn parse_file_line(p: usize, len: usize, e: usize) -> bool {
+    // Tokens split by space: 6 tokens.
+    let mut starts: [usize; 6] = [0, 0, 0, 0, 0, 0];
+    let mut lens: [usize; 6] = [0, 0, 0, 0, 0, 0];
+    let mut ntok: usize = 0;
+    let mut i: usize = 0;
+    while i < len && ntok < 6 {
+        while i < len && peek(p, i) == 32u8 {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        starts[ntok] = i;
+        while i < len && peek(p, i) != 32u8 {
+            i += 1;
+        }
+        lens[ntok] = i - starts[ntok];
+        ntok += 1;
+    }
+    if ntok != 6 || lens[0] > 63 || lens[5] != 64 {
+        return false;
+    }
+    let _n = buf_put_buf(e, 0, p + starts[0], lens[0]);
+    // mode octal
+    let mut mode: usize = 0;
+    let mut q: usize = 0;
+    while q < lens[1] {
+        let b = peek(p, starts[1] + q);
+        if b < 48u8 || b > 55u8 {
+            return false;
+        }
+        mode = mode * 8 + (b - 48u8) as usize;
+        q += 1;
+    }
+    write_u64(e + 128, mode as u64);
+    write_u64(e + 136, parse_num(p + starts[2], lens[2]) as u64);
+    write_u64(e + 144, parse_num(p + starts[3], lens[3]) as u64);
+    write_u64(e + 152, parse_num(p + starts[4], lens[4]) as u64);
+    let _h = buf_put_buf(e + 64, 0, p + starts[5], 64);
+    true
+}
+
+fn read_file_ptr(path: usize, buf: usize, max: usize) -> i64 {
+    let fd = open_path(path, OPEN_READ);
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    loop {
+        if done >= max {
+            break;
+        }
+        let n = sys_call(SYS_READ, fd as usize, buf + done, max - done);
+        if n <= 0 {
+            break;
+        }
+        done += n as usize;
+    }
+    let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+    done as i64
+}
+
+fn write_file_ptr(path: usize, buf: usize, len: usize, mode: usize) -> i64 {
+    let mut tries: usize = 0;
+    let mut fd: i64 = -11;
+    while fd == -11 && tries < 200 {
+        fd = sys_call(SYS_OPEN, path, OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC, mode);
+        if fd == -11 {
+            tries += 1;
+            sys_call(SYS_SLEEP, 10, 0, 0);
+        }
+    }
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    while done < len {
+        let mut chunk = len - done;
+        if chunk > 512 {
+            chunk = 512;
+        }
+        let n = sys_call(SYS_WRITE, fd as usize, buf + done, chunk);
+        if n <= 0 {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return n;
+        }
+        done += n as usize;
+    }
+    sys_call(SYS_CLOSE, fd as usize, 0, 0)
+}
+
+// Read db for name; call f-like handling inline in callers via
+// returned buffer length. db content at scratch+4096.
+fn read_db(name: usize) -> i64 {
+    let db = scratch() + 37376;
+    let mut doff = buf_put_str(db, 0, "/var/lib/ferra-pkg/");
+    doff = buf_put_buf(db, doff, name, buf_len(name));
+    doff = buf_put_str(db, doff, ".db");
+    read_file_ptr(db, scratch() + 35328, 1900)
+}
+
+fn remove_stale(name: usize, table: usize, nfiles: usize) {
+    let blen = read_db(name);
+    if blen <= 0 {
+        return;
+    }
+    let buf = scratch() + 35328;
+    let total = blen as usize;
+    let mut pos: usize = 0;
+    while pos < total {
+        let mut eol = pos;
+        while eol < total && peek(buf, eol) != 10u8 {
+            eol += 1;
+        }
+        if starts_with(buf + pos, eol - pos, "file=") {
+            let path = scratch() + 37376;
+            let plen = eol - pos - 5;
+            let _n = buf_put_buf(path, 0, buf + pos + 5, plen);
+            let mut keep = false;
+            let mut i: usize = 0;
+            while i < nfiles {
+                let e = table + i * 160;
+                if buf_len(e) == plen {
+                    let mut same = true;
+                    let mut q: usize = 0;
+                    while q < plen {
+                        if peek(e, q) != peek(path, q) {
+                            same = false;
+                        }
+                        q += 1;
+                    }
+                    if same {
+                        keep = true;
+                    }
+                }
+                i += 1;
+            }
+            if !keep {
+                let _u = sys_call(SYS_UNLINK, path, 0, 0);
+            }
+        }
+        pos = eol + 1;
+    }
+}
+
+fn remove_pkg(name: usize) -> bool {
+    let blen = read_db(name);
+    if blen <= 0 {
+        print_str("ferra-pkg: not installed\r\n");
+        return false;
+    }
+    let buf = scratch() + 35328;
+    let total = blen as usize;
+    let mut pos: usize = 0;
+    let mut removed: usize = 0;
+    while pos < total {
+        let mut eol = pos;
+        while eol < total && peek(buf, eol) != 10u8 {
+            eol += 1;
+        }
+        if starts_with(buf + pos, eol - pos, "file=") {
+            let path = scratch() + 37376;
+            let _n = buf_put_buf(path, 0, buf + pos + 5, eol - pos - 5);
+            if sys_call(SYS_UNLINK, path, 0, 0) == 0 {
+                removed += 1;
+            }
+        }
+        pos = eol + 1;
+    }
+    let db = scratch() + 37376;
+    let mut doff = buf_put_str(db, 0, "/var/lib/ferra-pkg/");
+    doff = buf_put_buf(db, doff, name, buf_len(name));
+    doff = buf_put_str(db, doff, ".db");
+    let _u = sys_call(SYS_UNLINK, db, 0, 0);
+    print_str("ferra-pkg: removed ");
+    print_buf(name, buf_len(name));
+    print_str(" (");
+    print_num(removed);
+    print_str(" files)\r\n");
+    true
+}
+
+fn list_pkgs() {
+    let dir = scratch() + 37376;
+    let _n = buf_put_str(dir, 0, "/var/lib/ferra-pkg");
+    let buf = scratch() + 2048;
+    let n = sys_call(SYS_LIST, dir, buf, 1024);
+    if n <= 0 {
+        print_str("(no packages)\r\n");
+        return;
+    }
+    // For each .db, print name + version lines.
+    let total = n as usize;
+    let mut pos: usize = 0;
+    while pos < total {
+        let mut eol = pos;
+        while eol < total && peek(buf, eol) != 10u8 {
+            eol += 1;
+        }
+        if eol > pos {
+            let name = scratch() + 37632;
+            let mut nlen = eol - pos;
+            if nlen > 3 {
+                nlen -= 3; // strip .db
+            }
+            let _x = buf_put_buf(name, 0, buf + pos, nlen);
+            let blen = read_db(name);
+            if blen > 0 {
+                let db = scratch() + 35328;
+                // print first two lines
+                let mut lines: usize = 0;
+                let mut q: usize = 0;
+                while q < blen as usize && lines < 2 {
+                    if peek(db, q) == 10u8 {
+                        lines += 1;
+                        print_str(" ");
+                    } else {
+                        print_buf(db + q, 1);
+                    }
+                    q += 1;
+                }
+                print_str("\r\n");
+            }
+        }
+        pos = eol + 1;
+    }
+}
+
+fn boot_conf_read(active: usize, booted: usize, tries: usize) -> bool {
+    let buf = scratch() + 35328;
+    let n = read_file("/boot/boot.conf", buf, 256);
+    if n < 25 {
+        return false;
+    }
+    poke(active, 0, peek(buf, 7));
+    poke(booted, 0, peek(buf, 16));
+    write_u64(tries, (peek(buf, 24) - 48u8) as u64);
+    true
+}
+
+fn boot_conf_write(active: u8, booted: u8, tries: usize) {
+    let buf = scratch() + 35328;
+    let mut off = buf_put_str(buf, 0, "active=a\nbooted=a\ntries=0\n");
+    poke(buf, 7, active);
+    poke(buf, 16, booted);
+    poke(buf, 24, (48usize + tries % 10) as u8);
+    while off < 128 {
+        poke(buf, off, 35u8);
+        off += 1;
+    }
+    let _w = write_file("/boot/boot.conf", buf, 128, 420);
+}
+
+fn kernel_install(slot: u8) -> bool {
+    let base = if slot == 97u8 { SLOT_A_SECTOR } else { SLOT_B_SECTOR };
+    let buf = scratch();
+    let mut sector = base;
+    let mut total_bytes: usize = 0;
+    let mut a: usize = 3;
+    while a < argc() {
+        let fd = open_path(argv_ptr(a), OPEN_READ);
+        if fd < 0 {
+            print_str("ferra-pkg: cannot open chunk\r\n");
+            return false;
+        }
+        loop {
+            // Read up to 8 sectors (4096 bytes) at a time.
+            let mut done: usize = 0;
+            while done < 4096 {
+                let n = sys_call(SYS_READ, fd as usize, buf + done, 4096usize - done);
+                if n == -11 {
+                    // VFS lock contended; retry.
+                    let _s = sys_call(SYS_SLEEP, 10, 0, 0);
+                    continue;
+                }
+                if n <= 0 {
+                    break;
+                }
+                done += n as usize;
+            }
+            if done == 0 {
+                break;
+            }
+            let sectors = (done + 511) / 512;
+            if sector + sectors > base + SLOT_SECTORS {
+                print_str("ferra-pkg: kernel too large for slot\r\n");
+                return false;
+            }
+            // Zero-pad the tail sector.
+            let mut q = done;
+            while q < sectors * 512 {
+                poke(buf, q, 0u8);
+                q += 1;
+            }
+            let r = sys_call(SYS_DISK_WRITE, sector, buf, sectors);
+            if r < 0 {
+                print_str("ferra-pkg: disk write failed\r\n");
+                return false;
+            }
+            sector += sectors;
+            total_bytes += done;
+            if done < 4096 {
+                break;
+            }
+        }
+        let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+        a += 1;
+    }
+    print_str("ferra-pkg: kernel slot ");
+    print_buf(argv_ptr(2), 1);
+    print_str(" written (");
+    print_num(total_bytes);
+    print_str(" bytes)\r\n");
+    true
+}
+
+fn run() {
+    if argc() < 2 {
+        print_str("usage: ferra-pkg install|upgrade|remove|list|kernel-*\r\n");
+        exit(1);
+    }
+    let cmd = argv_ptr(1);
+    let clen = buf_len(cmd);
+    if buf_eq_str(cmd, clen, "list") {
+        list_pkgs();
+        exit(0);
+    }
+    if buf_eq_str(cmd, clen, "kernel-status") {
+        let buf = scratch() + 35328;
+        let n = read_file("/boot/boot.conf", buf, 256);
+        if n > 0 {
+            print_buf(buf, 25);
+        } else {
+            print_str("no boot.conf\r\n");
+        }
+        exit(0);
+    }
+    if my_uid() != 0 {
+        print_str("ferra-pkg: root only\r\n");
+        exit(1);
+    }
+    if buf_eq_str(cmd, clen, "install") || buf_eq_str(cmd, clen, "upgrade") {
+        if argc() < 3 {
+            print_str("usage: ferra-pkg install <bundle>\r\n");
+            exit(1);
+        }
+        if install_bundle(argv_ptr(2)) {
+            exit(0);
+        }
+        exit(1);
+    } else if buf_eq_str(cmd, clen, "remove") {
+        if argc() < 3 {
+            print_str("usage: ferra-pkg remove <name>\r\n");
+            exit(1);
+        }
+        if remove_pkg(argv_ptr(2)) {
+            exit(0);
+        }
+        exit(1);
+    } else if buf_eq_str(cmd, clen, "kernel-install") {
+        if argc() < 4 {
+            print_str("usage: ferra-pkg kernel-install <a|b> <chunk>...\r\n");
+            exit(1);
+        }
+        let slot = peek(argv_ptr(2), 0);
+        if kernel_install(slot) {
+            exit(0);
+        }
+        exit(1);
+    } else if buf_eq_str(cmd, clen, "kernel-activate") {
+        if argc() < 3 {
+            print_str("usage: ferra-pkg kernel-activate <a|b>\r\n");
+            exit(1);
+        }
+        let slot = peek(argv_ptr(2), 0);
+        let mut ab: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+        let ap: usize = unsafe { (&raw const ab[3]) as usize };
+        if boot_conf_read(ap, ap + 8, ap + 16) {
+            boot_conf_write(slot, peek(ap, 8), 0);
+            print_str("ferra-pkg: active slot set\r\n");
+            exit(0);
+        }
+        exit(1);
+    } else if buf_eq_str(cmd, clen, "kernel-fail-next") {
+        let buf = scratch() + 35328;
+        poke(buf, 0, 49u8);
+        let _w = write_file("/boot/fail-next", buf, 1, 420);
+        print_str("ferra-pkg: next boot will fail (simulated)\r\n");
+        exit(0);
+    }
+    print_str("ferra-pkg: unknown command\r\n");
+    exit(1);
+}
+
+fn main() {
+    // 48 KiB scratch on the heap (the stack is only 64 KiB).
+    // Layout: prelude helpers 0..8192, bundle 8192..32192,
+    // table/name/stage/db above 32768.
+    let mut v: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 49152 {
+        v.push(0u8);
+        i += 1;
+    }
+    let bp: usize = unsafe { (&raw const v[0]) as usize };
+    init_scratch(bp);
+    run();
+}

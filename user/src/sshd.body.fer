@@ -1,0 +1,1452 @@
+// ---- /bin/sshd: SSH server (Phase D) ----
+// Minimal SSH-2 server on extracted packages/crypto
+// primitives (see user/src/sshd.crypto.fer):
+//   - kex curve25519-sha256, host key ecdsa-sha2-nistp256
+//     (generated on first boot, /etc/ssh/hostkey.bin 0600)
+//   - cipher aes128-ctr + hmac-sha2-256 only
+//   - password authentication against /etc/shadow via
+//     SYS_AUTH; failures/successes appended to
+//     /var/log/auth.log for the fail2ban daemon
+//   - one session per process: after authentication sshd
+//     drops to the user's uid, serves a built-in shell
+//     (echo/id/whoami/ls/cat/help/exit; no pty, no port
+//     forwarding, no sftp/scp, no publickey auth), exits,
+//     and the supervisor restarts it for the next connection.
+// Built-in shell instead of exec'ing /bin/sh because FerOS
+// has no pipes/ptys to connect a channel to a child process.
+
+pub fn random_bytes(n: i32) -> Result<Vec<u8>, String> {
+    if n <= 0 || n > 1024 {
+        return Err(String::from("invalid random length"));
+    }
+    let mut buf: [u64; 128] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    let r = sys_call(SYS_GETRANDOM, bp, n as usize, 0);
+    if r != n as i64 {
+        return Err(String::from("cannot read random"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < n {
+        out.push(peek(bp, i as usize));
+        i += 1;
+    }
+    return Ok(out);
+}
+
+fn vcopy(v: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < v.len() {
+        out.push(v[i]);
+        i += 1;
+    }
+    out
+}
+
+fn vslice(v: &Vec<u8>, start: i32, len: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < len {
+        out.push(v[start + i]);
+        i += 1;
+    }
+    out
+}
+
+fn vpush(out: &mut Vec<u8>, v: &Vec<u8>) {
+    let mut i: i32 = 0;
+    while i < v.len() {
+        out.push(v[i]);
+        i += 1;
+    }
+}
+
+fn vpush_str(out: &mut Vec<u8>, s: &str) {
+    let mut i: i32 = 0;
+    while i < s.len() {
+        out.push(s[i] as u8);
+        i += 1;
+    }
+}
+
+fn push16(out: &mut Vec<u8>, v: i32) {
+    out.push(((v >> 8) & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+fn push24(out: &mut Vec<u8>, v: i32) {
+    out.push(((v >> 16) & 255) as u8);
+    out.push(((v >> 8) & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+fn get16(v: &Vec<u8>, off: i32) -> i32 {
+    ((v[off] as i32) << 8) | (v[off + 1] as i32)
+}
+
+fn zeros(n: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < n {
+        out.push(0);
+        i += 1;
+    }
+    out
+}
+
+// ---- socket I/O over packed buffers ----
+fn sock_send_all(s: usize, data: &Vec<u8>) -> bool {
+    let buf = scratch() + 4096;
+    let mut done: i32 = 0;
+    while done < data.len() {
+        let mut chunk = data.len() - done;
+        if chunk > 1000 {
+            chunk = 1000;
+        }
+        let mut i: i32 = 0;
+        while i < chunk {
+            poke(buf, i as usize, data[done + i]);
+            i += 1;
+        }
+        let mut sent = false;
+        let mut tries: usize = 0;
+        while tries < 100 && !sent {
+            let r = sys_call(SYS_SEND, s, buf, chunk as usize);
+            if r == chunk as i64 {
+                sent = true;
+            } else if r == 0 {
+                return false;
+            } else {
+                tries += 1;
+                sleep_ms(50);
+            }
+        }
+        if !sent {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}
+
+// Read more bytes into inbox; false on close/timeout.
+fn sock_fill(s: usize, inbox: &mut Vec<u8>) -> bool {
+    let buf = scratch() + 5120;
+    let mut tries: usize = 0;
+    while tries < 200 {
+        let r = sys_call(SYS_RECV, s, buf, 2048);
+        if r > 0 {
+            let mut i: i64 = 0;
+            while i < r {
+                inbox.push(peek(buf, i as usize));
+                i += 1;
+            }
+            return true;
+        }
+        if r == 0 {
+            return false;
+        }
+        tries += 1;
+        sleep_ms(50);
+    }
+    false
+}
+
+// Take n bytes from the front of inbox (filling as needed).
+fn take(s: usize, inbox: &mut Vec<u8>, n: i32) -> Vec<u8> {
+    while inbox.len() < n {
+        if !sock_fill(s, &mut *inbox) {
+            return Vec::new();
+        }
+    }
+    let out = vslice(&*inbox, 0, n);
+    let rest = vslice(&*inbox, n, inbox.len() - n);
+    *inbox = rest;
+    out
+}
+
+// ---- SSH wire helpers ----
+fn push32(out: &mut Vec<u8>, v: i64) {
+    out.push(((v >> 24) & 255) as u8);
+    out.push(((v >> 16) & 255) as u8);
+    out.push(((v >> 8) & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+fn get32(v: &Vec<u8>, off: i32) -> i64 {
+    ((v[off] as i64) << 24) | ((v[off + 1] as i64) << 16)
+        | ((v[off + 2] as i64) << 8) | (v[off + 3] as i64)
+}
+
+fn ssh_string(out: &mut Vec<u8>, data: &Vec<u8>) {
+    push32(&mut *out, data.len() as i64);
+    vpush(&mut *out, data);
+}
+
+fn ssh_cstring(out: &mut Vec<u8>, s: &str) {
+    push32(&mut *out, s.len() as i64);
+    vpush_str(&mut *out, s);
+}
+
+// Read an SSH string at off; returns (data, next_off).
+fn read_string(v: &Vec<u8>, off: i32) -> (Vec<u8>, i32) {
+    let mut slen: i32 = -1;
+    if off + 4 <= v.len() {
+        slen = get32(v, off) as i32;
+    }
+    if slen < 0 || off + 4 + slen > v.len() {
+        let e: Vec<u8> = Vec::new();
+        (e, off)
+    } else {
+        (vslice(v, off + 4, slen), off + 4 + slen)
+    }
+}
+
+fn vec_to_buf(v: &Vec<u8>, buf: usize) -> usize {
+    let mut i: i32 = 0;
+    while i < v.len() {
+        poke(buf, i as usize, v[i]);
+        i += 1;
+    }
+    poke(buf, v.len() as usize, 0u8);
+    v.len() as usize
+}
+
+fn str_eq(v: &Vec<u8>, s: &str) -> bool {
+    if v.len() != s.len() {
+        return false;
+    }
+    let mut i: i32 = 0;
+    while i < v.len() {
+        if v[i] != s[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// mpint encoding of a positive big-endian integer.
+fn mpint(data: &Vec<u8>) -> Vec<u8> {
+    let mut v = vcopy(data);
+    while v.len() > 1 && v[0] == 0 {
+        v = vslice(&v, 1, v.len() - 1);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if v.len() == 1 && v[0] == 0 {
+        push32(&mut out, 0);
+        return vcopy(&out);
+    }
+    if v[0] >= 128 {
+        push32(&mut out, (v.len() + 1) as i64);
+        out.push(0);
+    } else {
+        push32(&mut out, v.len() as i64);
+    }
+    vpush(&mut out, &v);
+    out
+}
+
+fn host_key_blob(pubkey: &Vec<u8>) -> Vec<u8> {
+    let mut blob: Vec<u8> = Vec::new();
+    ssh_cstring(&mut blob, "ecdsa-sha2-nistp256");
+    ssh_cstring(&mut blob, "nistp256");
+    ssh_string(&mut blob, pubkey);
+    blob
+}
+
+fn load_or_make_hostkey() -> (Vec<u8>, Vec<u8>) {
+    let buf = scratch() + 2048;
+    let kn = read_file("/etc/ssh/hostkey.bin", buf, 64);
+    if kn == 32 {
+        let mut key: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < 32 {
+            key.push(peek(buf, i));
+            i += 1;
+        }
+        match p256_base_mult(&key) {
+            Ok(p) => {
+                print_str("SSHD host key loaded\r\n");
+                return (key, p);
+            }
+            Err(_) => {}
+        }
+    }
+    let mut key: Vec<u8> = Vec::new();
+    let mut pubkey: Vec<u8> = Vec::new();
+    let mut tries: i32 = 0;
+    while tries < 20 {
+        key = match random_bytes(32) {
+            Ok(v) => v,
+            Err(_) => Vec::new(),
+        };
+        if key.len() == 32 {
+            match p256_base_mult(&key) {
+                Ok(p) => {
+                    pubkey = p;
+                    break;
+                }
+                Err(_) => {
+                    tries += 1;
+                }
+            }
+        } else {
+            tries += 1;
+        }
+    }
+    let mut i: i32 = 0;
+    while i < key.len() {
+        poke(buf, i as usize, key[i]);
+        i += 1;
+    }
+    let _w = write_file("/etc/ssh/hostkey.bin", buf, 32, 384);
+    print_str("SSHD host key generated and stored\r\n");
+    print_str("SSHD restarting for fresh heap\r\n");
+    exit(0);
+    (key, pubkey)
+}
+
+fn auth_log(ok: bool, peer_ip: usize, user: &Vec<u8>) {
+    let buf = scratch() + 3072;
+    let mut off = buf_put_str(buf, 0, if ok { "ok " } else { "fail " });
+    off = buf_put_ip(buf, off, peer_ip);
+    poke(buf, off, 32u8);
+    off += 1;
+    let ubuf = scratch() + 3584;
+    let ulen = vec_to_buf(user, ubuf);
+    off = buf_put_buf(buf, off, ubuf, ulen);
+    poke(buf, off, 32u8);
+    off += 1;
+    // epoch decimal
+    let mut tmp: [u64; 2] = [0u64, 0u64];
+    let tp: usize = unsafe { (&raw const tmp[0]) as usize };
+    let mut v = time_now();
+    let mut tl: usize = 0;
+    if v == 0 {
+        poke(tp, 0, 48u8);
+        tl = 1;
+    }
+    while v > 0 {
+        poke(tp, tl, (48usize + v % 10) as u8);
+        v = v / 10;
+        tl += 1;
+    }
+    let mut ti: usize = 0;
+    while ti < tl {
+        poke(buf, off + ti, peek(tp, tl - 1 - ti));
+        ti += 1;
+    }
+    off += tl;
+    poke(buf, off, 10u8);
+    off += 1;
+    let _a = append_file("/var/log/auth.log", buf, off);
+}
+
+// ---- packet layer ----
+// Plain packet: u32 len, u8 padlen, payload, padding.
+// Encrypted (aes128-ctr + hmac-sha2-256): whole packet
+// encrypted, MAC over seq||plain packet appended. (The
+// aes128-gcm@openssh.com path was dropped: OpenSSH rejected
+// our server-to-client packets with MAC errors while
+// accepting client-to-server; CTR+HMAC is interoperable
+// and gated.)
+
+fn pad_packet(payload: &Vec<u8>) -> Vec<u8> {
+    // returns padlen||payload||padding; the whole packet
+    // (4-byte length + body) must be a multiple of the
+    // cipher block size (16 for AES-GCM; plain packets also
+    // accept 16-byte alignment).
+    let mut total = 1 + payload.len();
+    let mut pad = 16 - ((total + 4) % 16);
+    if pad < 4 {
+        pad += 16;
+    }
+    total += pad;
+    let mut out: Vec<u8> = Vec::new();
+    out.push(pad as u8);
+    vpush(&mut out, payload);
+    let rnd = match random_bytes(pad) {
+        Ok(v) => v,
+        Err(_) => zeros(pad),
+    };
+    vpush(&mut out, &rnd);
+    out
+}
+
+fn send_plain(s: usize, payload: &Vec<u8>) -> bool {
+    let body = pad_packet(payload);
+    let mut pkt: Vec<u8> = Vec::new();
+    push32(&mut pkt, body.len() as i64);
+    vpush(&mut pkt, &body);
+    sock_send_all(s, &pkt)
+}
+
+fn aes_ctr_crypt(key: &Vec<u8>, ctr_off: usize, data: &Vec<u8>) -> Vec<u8> {
+    // AES-128-CTR, counter state (16 bytes) in scratch at
+    // ctr_off, big-endian increment per block, continuous
+    // across packets.
+    let sbox = aes_sbox();
+    let (w, nr) = aes_expand_key(key, &sbox);
+    let ctrbuf = scratch() + ctr_off;
+    let mut out: Vec<u8> = Vec::new();
+    let mut off: i32 = 0;
+    while off < data.len() {
+        let mut block: Vec<u8> = Vec::new();
+        let mut i: i32 = 0;
+        while i < 16 {
+            block.push(peek(ctrbuf, i as usize));
+            i += 1;
+        }
+        let ks = aes_encrypt_block(&w, nr, &block, &sbox);
+        let mut j: i32 = 0;
+        while j < 16 && off + j < data.len() {
+            out.push((data[off + j] as i32 ^ ks[j] as i32) as u8);
+            j += 1;
+        }
+        // increment counter
+        let mut idx: i32 = 15;
+        while idx >= 0 {
+            let v = peek(ctrbuf, idx as usize) as i32 + 1;
+            poke(ctrbuf, idx as usize, (v & 255) as u8);
+            if v < 256 {
+                break;
+            }
+            idx -= 1;
+        }
+        off += 16;
+    }
+    out
+}
+
+fn send_enc(s: usize, key0: &Vec<u8>, mac0: &Vec<u8>, seq: i64, payload: &Vec<u8>, ctr_off: usize) -> bool {
+    let key = vcopy(key0);
+    let mac_key = vcopy(mac0);
+    let body = pad_packet(payload);
+    let mut plain: Vec<u8> = Vec::new();
+    push32(&mut plain, body.len() as i64);
+    vpush(&mut plain, &body);
+    let mut mac_input: Vec<u8> = Vec::new();
+    push32(&mut mac_input, seq);
+    vpush(&mut mac_input, &plain);
+    let mac = hmac_sha256(&mac_key, &mac_input);
+    let ct = aes_ctr_crypt(&key, ctr_off, &plain);
+    let mut pkt = vcopy(&ct);
+    vpush(&mut pkt, &mac);
+    sock_send_all(s, &pkt)
+}
+
+// Read one plain packet payload; empty on failure.
+fn recv_plain(s: usize, inbox: &mut Vec<u8>) -> Vec<u8> {
+    let header = take(s, &mut *inbox, 4);
+    if header.len() < 4 {
+        return Vec::new();
+    }
+    let plen = get32(&header, 0) as i32;
+    if plen < 5 || plen > 35000 {
+        return Vec::new();
+    }
+    let body = take(s, &mut *inbox, plen);
+    if body.len() < plen {
+        return Vec::new();
+    }
+    let padlen = body[0] as i32;
+    if 1 + padlen > plen {
+        return Vec::new();
+    }
+    vslice(&body, 1, plen - 1 - padlen)
+}
+
+fn recv_enc(s: usize, inbox: &mut Vec<u8>, key0: &Vec<u8>, mac0: &Vec<u8>, seq: i64, ctr_off: usize) -> Vec<u8> {
+    let key = vcopy(key0);
+    let mac_key = vcopy(mac0);
+    let first = take(s, &mut *inbox, 16);
+    if first.len() < 16 {
+        return Vec::new();
+    }
+    let head = aes_ctr_crypt(&key, ctr_off, &first);
+    let plen = get32(&head, 0) as i32;
+    if plen < 5 || plen > 35000 {
+        return Vec::new();
+    }
+    let total = 4 + plen;
+    let mut plain = vcopy(&head);
+    if total > 16 {
+        let rest = take(s, &mut *inbox, total - 16);
+        if rest.len() < total - 16 {
+            return Vec::new();
+        }
+        let rest_plain = aes_ctr_crypt(&key, ctr_off, &rest);
+        vpush(&mut plain, &rest_plain);
+    } else {
+        plain = vslice(&head, 0, total);
+    }
+    let mac = take(s, &mut *inbox, 32);
+    if mac.len() < 32 {
+        return Vec::new();
+    }
+    let mut mac_input: Vec<u8> = Vec::new();
+    push32(&mut mac_input, seq);
+    vpush(&mut mac_input, &plain);
+    let expect = hmac_sha256(&mac_key, &mac_input);
+    let mut diff: i32 = 0;
+    let mut i: i32 = 0;
+    while i < 32 {
+        diff = diff | (mac[i] as i32 ^ expect[i] as i32);
+        i += 1;
+    }
+    if diff != 0 {
+        return Vec::new();
+    }
+    let padlen = plain[4] as i32;
+    if 1 + padlen > plen {
+        return Vec::new();
+    }
+    vslice(&plain, 5, plen - 1 - padlen)
+}
+
+fn kexinit_payload() -> Vec<u8> {
+    let mut p: Vec<u8> = Vec::new();
+    p.push(20);
+    let cookie = match random_bytes(16) {
+        Ok(v) => v,
+        Err(_) => zeros(16),
+    };
+    vpush(&mut p, &cookie);
+    ssh_cstring(&mut p, "curve25519-sha256");
+    ssh_cstring(&mut p, "ecdsa-sha2-nistp256");
+    ssh_cstring(&mut p, "aes128-ctr");
+    ssh_cstring(&mut p, "aes128-ctr");
+    ssh_cstring(&mut p, "hmac-sha2-256");
+    ssh_cstring(&mut p, "hmac-sha2-256");
+    ssh_cstring(&mut p, "none");
+    ssh_cstring(&mut p, "none");
+    ssh_cstring(&mut p, "");
+    ssh_cstring(&mut p, "");
+    p.push(0);
+    push32(&mut p, 0);
+    p
+}
+
+// Built-in shell command; returns output text. Sets *done on exit.
+fn shell_exec(cmd: &Vec<u8>, user: &Vec<u8>, uid: usize, gid: usize, done: &mut bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    // split first word / rest
+    let mut sp: i32 = 0;
+    while sp < cmd.len() && cmd[sp] != 32 && cmd[sp] != 9 {
+        sp += 1;
+    }
+    let word = vslice(cmd, 0, sp);
+    let mut rest_start = sp;
+    while rest_start < cmd.len() && (cmd[rest_start] == 32 || cmd[rest_start] == 9) {
+        rest_start += 1;
+    }
+    let rest = vslice(cmd, rest_start, cmd.len() - rest_start);
+    if word.len() == 0 {
+        return vcopy(&out);
+    }
+    if str_eq(&word, "echo") {
+        vpush(&mut out, &rest);
+        vpush_str(&mut out, "\r\n");
+    } else if str_eq(&word, "whoami") {
+        vpush(&mut out, user);
+        vpush_str(&mut out, "\r\n");
+    } else if str_eq(&word, "id") {
+        vpush_str(&mut out, "uid=");
+        // decimal uid/gid
+        let buf = scratch() + 6144;
+        let mut off = buf_put_str(buf, 0, "");
+        let mut v = uid;
+        let mut tmp: [u64; 2] = [0u64, 0u64];
+        let tp: usize = unsafe { (&raw const tmp[0]) as usize };
+        let mut tl: usize = 0;
+        if v == 0 {
+            poke(tp, 0, 48u8);
+            tl = 1;
+        }
+        while v > 0 {
+            poke(tp, tl, (48usize + v % 10) as u8);
+            v = v / 10;
+            tl += 1;
+        }
+        let mut ti: usize = 0;
+        while ti < tl {
+            poke(buf, off + ti, peek(tp, tl - 1 - ti));
+            ti += 1;
+        }
+        off += tl;
+        off = buf_put_str(buf, off, " gid=");
+        v = gid;
+        tl = 0;
+        if v == 0 {
+            poke(tp, 0, 48u8);
+            tl = 1;
+        }
+        while v > 0 {
+            poke(tp, tl, (48usize + v % 10) as u8);
+            v = v / 10;
+            tl += 1;
+        }
+        ti = 0;
+        while ti < tl {
+            poke(buf, off + ti, peek(tp, tl - 1 - ti));
+            ti += 1;
+        }
+        off += tl;
+        let mut i: usize = 0;
+        while i < off {
+            out.push(peek(buf, i));
+            i += 1;
+        }
+        vpush_str(&mut out, "\r\n");
+    } else if str_eq(&word, "ls") {
+        let path_buf = scratch() + 6144;
+        let plen = if rest.len() > 0 {
+            vec_to_buf(&rest, path_buf)
+        } else {
+            buf_put_str(path_buf, 0, "/")
+        };
+        let _p = plen;
+        let lbuf = scratch() + 6656;
+        let r = sys_call(SYS_LIST, path_buf, lbuf, 1000);
+        if r > 0 {
+            let mut i: i64 = 0;
+            while i < r {
+                let b = peek(lbuf, i as usize);
+                if b == 10u8 {
+                    out.push(13);
+                }
+                out.push(b);
+                i += 1;
+            }
+        } else {
+            vpush_str(&mut out, "ls: cannot list\r\n");
+        }
+    } else if str_eq(&word, "cat") {
+        let path_buf = scratch() + 6144;
+        let _plen = vec_to_buf(&rest, path_buf);
+        let fd = open_path(path_buf, OPEN_READ);
+        if fd < 0 {
+            vpush_str(&mut out, "cat: cannot open\r\n");
+        } else {
+            let fbuf = scratch() + 6656;
+            loop {
+                let n = sys_call(SYS_READ, fd as usize, fbuf, 1000);
+                if n <= 0 {
+                    break;
+                }
+                let mut i: i64 = 0;
+                while i < n {
+                    out.push(peek(fbuf, i as usize));
+                    i += 1;
+                }
+                if out.len() > 8000 {
+                    break;
+                }
+            }
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+        }
+    } else if str_eq(&word, "help") {
+        vpush_str(&mut out, "echo id whoami ls cat help exit\r\n");
+    } else if str_eq(&word, "exit") || str_eq(&word, "logout") {
+        *done = true;
+        vpush_str(&mut out, "logout\r\n");
+    } else {
+        vpush_str(&mut out, "unknown command: ");
+        vpush(&mut out, &word);
+        vpush_str(&mut out, "\r\n");
+    }
+    out
+}
+
+fn send_channel_data(s: usize, key: &Vec<u8>, mac: &Vec<u8>, seq0: i64, chan: i64, data: &Vec<u8>) -> i64 {
+    let mut done: i32 = 0;
+    let mut seq = seq0;
+    while done < data.len() {
+        let mut chunk = data.len() - done;
+        if chunk > 1000 {
+            chunk = 1000;
+        }
+        let part = vslice(data, done, chunk);
+        let mut p: Vec<u8> = Vec::new();
+        p.push(94);
+        push32(&mut p, chan);
+        ssh_string(&mut p, &part);
+        if !send_enc(s, key, mac, seq, &p, 7600) {
+            return (0 - 1) as i64;
+        }
+        seq += 1;
+        done += chunk;
+    }
+    seq
+}
+
+fn derive_key(k_mpint: &Vec<u8>, exchange_hash: &Vec<u8>, letter: i32, need: i32) -> Vec<u8> {
+    let mut input: Vec<u8> = Vec::new();
+    vpush(&mut input, k_mpint);
+    vpush(&mut input, exchange_hash);
+    input.push(letter as u8);
+    vpush(&mut input, exchange_hash);
+    let mut out = sha256(&input);
+    while out.len() < need {
+        let mut input2: Vec<u8> = Vec::new();
+        vpush(&mut input2, k_mpint);
+        vpush(&mut input2, exchange_hash);
+        vpush(&mut input2, &out);
+        let more = sha256(&input2);
+        vpush(&mut out, &more);
+    }
+    vslice(&out, 0, need)
+}
+
+fn handle_client(s: usize, hostkey: &Vec<u8>, hostpub: &Vec<u8>, peer_ip: usize) -> bool {
+    // banner
+    let mut banner: Vec<u8> = Vec::new();
+    vpush_str(&mut banner, "SSH-2.0-FerOS_0.1\r\n");
+    if !sock_send_all(s, &banner) {
+        return false;
+    }
+    let mut inbox: Vec<u8> = Vec::new();
+    // read client banner line (skip any pre-banner lines)
+    let mut client_banner: Vec<u8> = Vec::new();
+    let mut lines: i32 = 0;
+    while client_banner.len() == 0 && lines < 10 {
+        // Scan inbox for a whole line (OpenSSH sends banner +
+        // KEXINIT together; byte-at-a-time take() over a
+        // ~1.5 KiB inbox corrupts the buffered packet).
+        let mut nl: i32 = -1;
+        while nl < 0 {
+            let mut i: i32 = 0;
+            while i < inbox.len() {
+                if inbox[i] == 10 {
+                    nl = i;
+                    break;
+                }
+                i += 1;
+            }
+            if nl < 0 {
+                if inbox.len() > 255 {
+                    return false;
+                }
+                if !sock_fill(s, &mut inbox) {
+                    return false;
+                }
+            }
+        }
+        let raw = take(s, &mut inbox, nl + 1);
+        let mut line: Vec<u8> = Vec::new();
+        let mut i: i32 = 0;
+        while i < raw.len() {
+            if raw[i] != 10 && raw[i] != 13 {
+                line.push(raw[i]);
+            }
+            i += 1;
+        }
+        lines += 1;
+        if line.len() >= 4 && line[0] == 83 && line[1] == 83 && line[2] == 72 && line[3] == 45 {
+            client_banner = vcopy(&line);
+        }
+    }
+    if client_banner.len() == 0 {
+        return false;
+    }
+    let mut seq_in: i64 = 0;
+    let mut seq_out: i64 = 0;
+    // KEXINIT exchange
+    let server_kexinit = vcopy(&kexinit_payload());
+    if !send_plain(s, &server_kexinit) {
+        return false;
+    }
+    seq_out += 1;
+    let client_kexinit = vcopy(&recv_plain(s, &mut inbox));
+    seq_in += 1;
+    if client_kexinit.len() == 0 || client_kexinit[0] != 20 {
+        print_str("SSHD bad KEXINIT\r\n");
+        return false;
+    }
+    // KEX_ECDH_INIT
+    let init = recv_plain(s, &mut inbox);
+    seq_in += 1;
+    if init.len() == 0 || init[0] != 30 {
+        print_str("SSHD bad KEX_ECDH_INIT\r\n");
+        return false;
+    }
+    let (client_pub0, _next) = read_string(&init, 1);
+    let client_pub = vcopy(&client_pub0);
+    if client_pub.len() != 32 {
+        return false;
+    }
+    let server_priv0 = match random_bytes(32) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let server_priv = vcopy(&server_priv0);
+    // vcopy crypto results immediately: Ferra codegen drops
+    // some moved Vecs at scope exit, and later allocations
+    // can reuse the block (see patch-alloc quarantine).
+    let server_pub0 = match x25519_base(&server_priv) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let server_pub = vcopy(&server_pub0);
+    let shared0 = match x25519(&server_priv, &client_pub) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let shared = vcopy(&shared0);
+    let ks_blob = vcopy(&host_key_blob(hostpub));
+    // exchange hash H
+    let mut h_input: Vec<u8> = Vec::new();
+    ssh_string(&mut h_input, &client_banner);
+    let mut server_banner: Vec<u8> = Vec::new();
+    vpush_str(&mut server_banner, "SSH-2.0-FerOS_0.1");
+    ssh_string(&mut h_input, &server_banner);
+    ssh_string(&mut h_input, &client_kexinit);
+    ssh_string(&mut h_input, &server_kexinit);
+    ssh_string(&mut h_input, &ks_blob);
+    ssh_string(&mut h_input, &client_pub);
+    ssh_string(&mut h_input, &server_pub);
+    let k_mpint = mpint(&shared);
+    vpush(&mut h_input, &k_mpint);
+    let exchange_hash = vcopy(&sha256(&h_input));
+    // Pre-build the reply prefix before signing: sign_fixed
+    // allocates heavily and moved-Vec drops can reuse the
+    // ks_blob/server_pub blocks during it.
+    let mut reply_prefix: Vec<u8> = Vec::new();
+    reply_prefix.push(31);
+    ssh_string(&mut reply_prefix, &ks_blob);
+    ssh_string(&mut reply_prefix, &server_pub);
+    let reply_prefix = vcopy(&reply_prefix);
+    let hostkey_copy = vcopy(hostkey);
+    // ECDSA-SHA2 signs SHA256(H), not H itself.
+    let sig_digest = vcopy(&sha256(&exchange_hash));
+    let raw_sig0 = sign_fixed(&hostkey_copy, &sig_digest);
+    let raw_sig = vcopy(&raw_sig0);
+    if raw_sig.len() != 64 {
+        return false;
+    }
+    let r_part = vslice(&raw_sig, 0, 32);
+    let s_part = vslice(&raw_sig, 32, 32);
+    let mut sig_inner: Vec<u8> = Vec::new();
+    let r_mp = mpint(&r_part);
+    let s_mp = mpint(&s_part);
+    // ecdsa signature blob inner: string r, string s where each
+    // is the mpint *value* bytes (mpint() already adds length;
+    // RFC 5656 wants string(mpint-bytes) — the mpint encoding
+    // without its length prefix is the value; mpint() output
+    // is length||value, so strip the length for the value and
+    // let ssh_string re-add it. Equivalent: use r_mp directly
+    // as the string encoding.
+    vpush(&mut sig_inner, &r_mp);
+    vpush(&mut sig_inner, &s_mp);
+    let mut sig_blob: Vec<u8> = Vec::new();
+    ssh_cstring(&mut sig_blob, "ecdsa-sha2-nistp256");
+    ssh_string(&mut sig_blob, &sig_inner);
+    let mut reply = vcopy(&reply_prefix);
+    ssh_string(&mut reply, &sig_blob);
+    if !send_plain(s, &reply) {
+        return false;
+    }
+    seq_out += 1;
+    // NEWKEYS
+    let mut newkeys: Vec<u8> = Vec::new();
+    newkeys.push(21);
+    if !send_plain(s, &newkeys) {
+        return false;
+    }
+    seq_out += 1;
+    let client_newkeys = recv_plain(s, &mut inbox);
+    seq_in += 1;
+    if client_newkeys.len() == 0 || client_newkeys[0] != 21 {
+        print_str("SSHD bad NEWKEYS\r\n");
+        return false;
+    }
+    // derive keys: HASH(K || H || letter || session_id)
+    let iv_c2s = vcopy(&derive_key(&k_mpint, &exchange_hash, 65, 16));
+    let iv_s2c = vcopy(&derive_key(&k_mpint, &exchange_hash, 66, 16));
+    let key_c2s = vcopy(&derive_key(&k_mpint, &exchange_hash, 67, 16));
+    let key_s2c = vcopy(&derive_key(&k_mpint, &exchange_hash, 68, 16));
+    let mac_c2s = vcopy(&derive_key(&k_mpint, &exchange_hash, 69, 32));
+    let mac_s2c = vcopy(&derive_key(&k_mpint, &exchange_hash, 70, 32));
+    // CTR counter state in scratch: c2s at 7500, s2c at 7600.
+    let mut ci: i32 = 0;
+    while ci < 16 {
+        poke(scratch() + 7500, ci as usize, iv_c2s[ci]);
+        poke(scratch() + 7600, ci as usize, iv_s2c[ci]);
+        ci += 1;
+    }
+    print_str("SSHD kex OK\r\n");
+    // ---- service + auth ----
+    let mut user: Vec<u8> = Vec::new();
+    let mut uid: usize = 0;
+    let mut gid: usize = 0;
+    let mut authed = false;
+    let mut auth_tries: i32 = 0;
+    while !authed {
+        let pkt = recv_enc(s, &mut inbox, &key_c2s, &mac_c2s, seq_in, 7500);
+        seq_in += 1;
+        if pkt.len() == 0 {
+            return false;
+        }
+        let msg = pkt[0] as i32;
+        if msg == 5 {
+            // service request
+            let (svc, _n) = read_string(&pkt, 1);
+            let mut resp: Vec<u8> = Vec::new();
+            resp.push(6);
+            ssh_string(&mut resp, &svc);
+            if !send_enc(s, &key_s2c, &mac_s2c, seq_out, &resp, 7600) {
+                return false;
+            }
+            seq_out += 1;
+        } else if msg == 50 {
+            let (uname, n1) = read_string(&pkt, 1);
+            let (_svc, n2) = read_string(&pkt, n1);
+            let (method, n3) = read_string(&pkt, n2);
+            user = uname;
+            let mut ok = false;
+            if str_eq(&method, "password") && n3 < pkt.len() {
+                let (password, _n4) = read_string(&pkt, n3 + 1);
+                // SYS_AUTH(user, password) deferred in kernel
+                let ubuf = scratch() + 4096;
+                let pbuf = scratch() + 4608;
+                let _ul = vec_to_buf(&user, ubuf);
+                let _pl = vec_to_buf(&password, pbuf);
+                let mut r: i64 = -11;
+                let mut tries: usize = 0;
+                while r == -11 && tries < 50 {
+                    r = sys_call(SYS_AUTH, ubuf, pbuf, 0);
+                    if r == -11 {
+                        tries += 1;
+                        sleep_ms(200);
+                    }
+                }
+                if r >= 0 {
+                    uid = (r as usize) & 4294967295;
+                    gid = (r as usize) >> 32;
+                    ok = true;
+                }
+                auth_log(ok, peer_ip, &user);
+                if ok {
+                    print_str("SSHD auth OK user=");
+                    let ub = scratch() + 5120;
+                    let ul = vec_to_buf(&user, ub);
+                    print_buf(ub, ul);
+                    print_str("\r\n");
+                } else {
+                    print_str("SSHD auth FAIL\r\n");
+                }
+            }
+            if ok {
+                let mut resp: Vec<u8> = Vec::new();
+                resp.push(52);
+                if !send_enc(s, &key_s2c, &mac_s2c, seq_out, &resp, 7600) {
+                    return false;
+                }
+                seq_out += 1;
+                authed = true;
+            } else {
+                auth_tries += 1;
+                let mut resp: Vec<u8> = Vec::new();
+                resp.push(51);
+                ssh_cstring(&mut resp, "password");
+                resp.push(0);
+                if !send_enc(s, &key_s2c, &mac_s2c, seq_out, &resp, 7600) {
+                    return false;
+                }
+                seq_out += 1;
+                if auth_tries > 6 {
+                    return false;
+                }
+            }
+        } else if msg == 1 {
+            return false;
+        } else {
+            // ignore other messages pre-auth
+        }
+    }
+    // Drop privileges to the authenticated user. sshd exits
+    // after this session; the supervisor restarts it as root.
+    if uid != 0 {
+        let _r = sys_call(SYS_SETUID, uid, gid, 0);
+    }
+    // ---- channel ----
+    let mut client_chan: i64 = -1;
+    let mut shell_mode = false;
+    let mut line: Vec<u8> = Vec::new();
+    let mut done = false;
+    while !done {
+        let pkt = recv_enc(s, &mut inbox, &key_c2s, &mac_c2s, seq_in, 7500);
+        seq_in += 1;
+        if pkt.len() == 0 {
+            break;
+        }
+        let msg = pkt[0] as i32;
+        if msg == 90 {
+            // channel open
+            let (ctype, n1) = read_string(&pkt, 1);
+            if !str_eq(&ctype, "session") {
+                let mut resp: Vec<u8> = Vec::new();
+                resp.push(92);
+                push32(&mut resp, get32(&pkt, n1));
+                push32(&mut resp, 3);
+                ssh_cstring(&mut resp, "only session channels");
+                ssh_cstring(&mut resp, "");
+                if !send_enc(s, &key_s2c, &mac_s2c, seq_out, &resp, 7600) {
+                    return false;
+                }
+                seq_out += 1;
+                continue;
+            }
+            client_chan = get32(&pkt, n1);
+            let mut resp: Vec<u8> = Vec::new();
+            resp.push(91);
+            push32(&mut resp, client_chan);
+            push32(&mut resp, 0);
+            push32(&mut resp, 32768);
+            push32(&mut resp, 16384);
+            if !send_enc(s, &key_s2c, &mac_s2c, seq_out, &resp, 7600) {
+                return false;
+            }
+            seq_out += 1;
+        } else if msg == 98 {
+            // channel request
+            let (rtype, n1) = read_string(&pkt, 5);
+            let want_reply = n1 < pkt.len() && pkt[n1] != 0;
+            let mut success = false;
+            if str_eq(&rtype, "shell") {
+                shell_mode = true;
+                success = true;
+            } else if str_eq(&rtype, "exec") {
+                let (cmd, _n2) = read_string(&pkt, n1 + 1);
+                success = true;
+                if want_reply {
+                    let mut resp: Vec<u8> = Vec::new();
+                    resp.push(99);
+                    push32(&mut resp, client_chan);
+                    if !send_enc(s, &key_s2c, &mac_s2c, seq_out, &resp, 7600) {
+                        return false;
+                    }
+                    seq_out += 1;
+                }
+                let mut exec_done = false;
+                let output = shell_exec(&cmd, &user, uid, gid, &mut exec_done);
+                seq_out = send_channel_data(s, &key_s2c, &mac_s2c, seq_out, client_chan, &output);
+                    if seq_out < 0 {
+                        return false;
+                    }
+                // exit-status + eof + close
+                let mut resp: Vec<u8> = Vec::new();
+                resp.push(98);
+                push32(&mut resp, client_chan);
+                ssh_cstring(&mut resp, "exit-status");
+                resp.push(0);
+                push32(&mut resp, 0);
+                let _s1 = send_enc(s, &key_s2c, &mac_s2c, seq_out, &resp, 7600);
+                seq_out += 1;
+                let mut eof: Vec<u8> = Vec::new();
+                eof.push(96);
+                push32(&mut eof, client_chan);
+                let _s2 = send_enc(s, &key_s2c, &mac_s2c, seq_out, &eof, 7600);
+                seq_out += 1;
+                let mut close: Vec<u8> = Vec::new();
+                close.push(97);
+                push32(&mut close, client_chan);
+                let _s3 = send_enc(s, &key_s2c, &mac_s2c, seq_out, &close, 7600);
+                seq_out += 1;
+                done = true;
+                continue;
+            } else if str_eq(&rtype, "env") {
+                success = false;
+            } else if str_eq(&rtype, "pty-req") {
+                success = false;
+            }
+            if want_reply {
+                let mut resp: Vec<u8> = Vec::new();
+                resp.push(if success { 99 } else { 100 });
+                push32(&mut resp, client_chan);
+                if !send_enc(s, &key_s2c, &mac_s2c, seq_out, &resp, 7600) {
+                    return false;
+                }
+                seq_out += 1;
+            }
+            if shell_mode && str_eq(&rtype, "shell") {
+                let mut greeting: Vec<u8> = Vec::new();
+                vpush_str(&mut greeting, "FerOS sshd (built-in shell; help for commands)\r\nferos$ ");
+                seq_out = send_channel_data(s, &key_s2c, &mac_s2c, seq_out, client_chan, &greeting);
+                    if seq_out < 0 {
+                        return false;
+                    }
+            }
+        } else if msg == 94 {
+            // channel data
+            let (data, _n1) = read_string(&pkt, 5);
+            if shell_mode {
+                // echo input, accumulate line
+                seq_out = send_channel_data(s, &key_s2c, &mac_s2c, seq_out, client_chan, &data);
+                    if seq_out < 0 {
+                        return false;
+                    }
+                let mut i: i32 = 0;
+                while i < data.len() {
+                    let b = data[i];
+                    if b == 10 || b == 13 {
+                        if line.len() > 0 || b == 10 {
+                            let mut cmd_done = false;
+                            let output = shell_exec(&line, &user, uid, gid, &mut cmd_done);
+                            let mut with_prompt = output;
+                            if !cmd_done {
+                                vpush_str(&mut with_prompt, "feros$ ");
+                            }
+                            seq_out = send_channel_data(s, &key_s2c, &mac_s2c, seq_out, client_chan, &with_prompt);
+                                if seq_out < 0 {
+                                    return false;
+                                }
+                            line = Vec::new();
+                            if cmd_done {
+                                done = true;
+                            }
+                        }
+                    } else if b == 3 {
+                        // Ctrl-C: clear line
+                        line = Vec::new();
+                    } else if b == 4 {
+                        done = true;
+                    } else {
+                        line.push(b);
+                    }
+                    i += 1;
+                }
+            }
+        } else if msg == 96 || msg == 97 {
+            // eof / close: answer close and finish
+            let mut close: Vec<u8> = Vec::new();
+            close.push(97);
+            push32(&mut close, client_chan);
+            let _s = send_enc(s, &key_s2c, &mac_s2c, seq_out, &close, 7600);
+            seq_out += 1;
+            done = true;
+        } else if msg == 80 {
+            // global request: fail if reply wanted
+            if pkt.len() > 1 {
+                let (gtype, n1) = read_string(&pkt, 1);
+                let _g = gtype;
+                if n1 < pkt.len() && pkt[n1] != 0 {
+                    let mut resp: Vec<u8> = Vec::new();
+                    resp.push(82);
+                    if !send_enc(s, &key_s2c, &mac_s2c, seq_out, &resp, 7600) {
+                        return false;
+                    }
+                    seq_out += 1;
+                }
+            }
+        } else if msg == 1 {
+            done = true;
+        }
+        // window-adjust (93) and others: ignore
+    }
+    print_str("SSHD session done\r\n");
+    true
+}
+
+// ---- fixed-buffer mod-n arithmetic for ECDSA signing ----
+// The extracted p256_modn_* functions allocate a Vec per
+// normalize/add; modn_mul is double-and-add (256 iterations)
+// and modn_invert is 256 muls, so one extracted
+// ecdsa_p256_sign allocates tens of MiB of limb Vecs and
+// OOMs the bump/free-list heap in ring 3. This version does
+// the same 16x16-bit-limb arithmetic in stack buffers with
+// no allocation. R = k*G still uses the extracted
+// p256_scalar_mult (one scalar multiplication fits).
+// Buffers are 16 i64 limbs little-endian at a usize base.
+
+fn mn_get(b: usize, i: i32) -> i64 {
+    read_u64(b + (i as usize) * 8) as i64
+}
+
+fn mn_put(b: usize, i: i32, v: i64) {
+    write_u64(b + (i as usize) * 8, v as u64);
+}
+
+fn mn_n(i: i32) -> i64 {
+    // group order n, 16-bit limbs little-endian
+    if i == 0 { return 9553; }
+    if i == 1 { return 64611; }
+    if i == 2 { return 51906; }
+    if i == 3 { return 62393; }
+    if i == 4 { return 40580; }
+    if i == 5 { return 42775; }
+    if i == 6 { return 64173; }
+    if i == 7 { return 48358; }
+    if i == 12 { return 0; }
+    if i == 13 { return 0; }
+    65535
+}
+
+fn mn_normalize(w: usize) {
+    let mut round: i32 = 0;
+    while round < 4 {
+        let mut changed = false;
+        let mut j: i32 = 0;
+        while j < 15 {
+            let v = mn_get(w, j);
+            if v >= 65536 {
+                changed = true;
+                mn_put(w, j, v & 65535);
+                mn_put(w, j + 1, mn_get(w, j + 1) + (v >> 16));
+            }
+            j += 1;
+        }
+        if !changed {
+            break;
+        }
+        round += 1;
+    }
+    let mut tries: i32 = 0;
+    while tries < 4 {
+        let mut ge = true;
+        let mut j2: i32 = 15;
+        while j2 >= 0 {
+            if mn_get(w, j2) > mn_n(j2) {
+                break;
+            }
+            if mn_get(w, j2) < mn_n(j2) {
+                ge = false;
+                break;
+            }
+            j2 -= 1;
+        }
+        if !ge {
+            break;
+        }
+        let mut borrow: i64 = 0;
+        let mut k2: i32 = 0;
+        while k2 < 16 {
+            let d = mn_get(w, k2) - mn_n(k2) - borrow;
+            if d < 0 {
+                mn_put(w, k2, d + 65536);
+                borrow = 1;
+            } else {
+                mn_put(w, k2, d);
+                borrow = 0;
+            }
+            k2 += 1;
+        }
+        tries += 1;
+    }
+}
+
+fn mn_copy(dst: usize, src: usize) {
+    let mut i: i32 = 0;
+    while i < 16 {
+        mn_put(dst, i, mn_get(src, i));
+        i += 1;
+    }
+}
+
+fn mn_add(dst: usize, a: usize, b: usize) {
+    let mut i: i32 = 0;
+    while i < 16 {
+        mn_put(dst, i, mn_get(a, i) + mn_get(b, i));
+        i += 1;
+    }
+    mn_normalize(dst);
+}
+
+fn mn_mul(dst: usize, a: usize, b: usize, tmp: usize) {
+    // double-and-add over bits of b; dst may alias a or b
+    // only via tmp staging by caller (we stage a/b first).
+    let mut acc: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let accp: usize = unsafe { (&raw const acc[0]) as usize };
+    let mut av: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let avp: usize = unsafe { (&raw const av[0]) as usize };
+    let mut bv: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bvp: usize = unsafe { (&raw const bv[0]) as usize };
+    mn_copy(avp, a);
+    mn_copy(bvp, b);
+    let mut bit: i32 = 255;
+    while bit >= 0 {
+        let mut i: i32 = 0;
+        while i < 16 {
+            mn_put(tmp, i, mn_get(accp, i) + mn_get(accp, i));
+            i += 1;
+        }
+        mn_normalize(tmp);
+        mn_copy(accp, tmp);
+        let limb = bit / 16;
+        let shift = (bit % 16) as i64;
+        if ((mn_get(bvp, limb) >> shift) & 1) == 1 {
+            mn_add(tmp, accp, avp);
+            mn_copy(accp, tmp);
+        }
+        bit -= 1;
+    }
+    mn_copy(dst, accp);
+}
+
+fn mn_invert(dst: usize, a: usize, tmp: usize) {
+    // a^(n-2), square-and-multiply
+    let mut acc: [u64; 16] = [1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let accp: usize = unsafe { (&raw const acc[0]) as usize };
+    let mut bit: i32 = 255;
+    while bit >= 0 {
+        mn_mul(tmp, accp, accp, tmp + 128);
+        mn_copy(accp, tmp);
+        let limb = bit / 16;
+        let shift = (bit % 16) as i64;
+        let explimb = if limb == 0 { mn_n(0) - 2 } else { mn_n(limb) };
+        if ((explimb >> shift) & 1) == 1 {
+            mn_mul(tmp, accp, a, tmp + 128);
+            mn_copy(accp, tmp);
+        }
+        bit -= 1;
+    }
+    mn_copy(dst, accp);
+}
+
+fn mn_from_bytes(dst: usize, bytes: &Vec<u8>) {
+    let mut i: i32 = 0;
+    while i < 16 {
+        let hi = bytes[31 - i * 2 - 1] as i64;
+        let lo = bytes[31 - i * 2] as i64;
+        mn_put(dst, i, hi * 256 + lo);
+        i += 1;
+    }
+    mn_normalize(dst);
+}
+
+fn mn_to_bytes(src: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 15;
+    while i >= 0 {
+        let v = mn_get(src, i);
+        out.push(((v >> 8) & 255) as u8);
+        out.push((v & 255) as u8);
+        i -= 1;
+    }
+    out
+}
+
+fn mn_is_zero(a: usize) -> bool {
+    let mut i: i32 = 0;
+    while i < 16 {
+        if mn_get(a, i) != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// ECDSA P-256 sign, RFC 6979 deterministic nonce (extracted),
+// R = k*G (extracted scalar mult), s via fixed-buffer mod-n.
+fn sign_fixed(key: &Vec<u8>, hash: &Vec<u8>) -> Vec<u8> {
+    let empty: Vec<u8> = Vec::new();
+    if key.len() != 32 || hash.len() != 32 {
+        return Vec::new();
+    }
+    let k = p256_rfc6979_nonce(key, hash);
+    let gx = p256_gx_limbs();
+    let gy = p256_gy_limbs();
+    let z1 = p256_one();
+    let (rx, ry, rz) = p256_scalar_mult(&k, &gx, &gy, &z1);
+    if p256_is_zero(&rz) {
+        return Vec::new();
+    }
+    let (ax, _ay) = p256_to_affine(&rx, &ry, &rz);
+    // buffers: r, z, d, rd, zrd, kinv, s, tmp (2x16 limbs)
+    let mut bufs: [u64; 160] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const bufs[0]) as usize };
+    let r = bp;
+    let z = bp + 128;
+    let d = bp + 256;
+    let rd = bp + 384;
+    let zrd = bp + 512;
+    let kinv = bp + 640;
+    let sbuf = bp + 768;
+    let tmp = bp + 896;
+    // r = ax mod n (ax is 32-byte big-endian)
+    mn_from_bytes(r, &ax);
+    if mn_is_zero(r) {
+        return Vec::new();
+    }
+    mn_from_bytes(z, hash);
+    mn_from_bytes(d, key);
+    mn_mul(rd, r, d, tmp);
+    mn_add(zrd, z, rd);
+    let mut kb: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let kbp: usize = unsafe { (&raw const kb[0]) as usize };
+    mn_from_bytes(kbp, &k);
+    mn_invert(kinv, kbp, tmp);
+    mn_mul(sbuf, kinv, zrd, tmp);
+    if mn_is_zero(sbuf) {
+        return Vec::new();
+    }
+    let mut out = mn_to_bytes(r);
+    let sb = mn_to_bytes(sbuf);
+    let mut j: i32 = 0;
+    while j < 32 {
+        out.push(sb[j]);
+        j += 1;
+    }
+    out
+}
+
+fn run() {
+    let rbuf = scratch() + 6144;
+    let _r = sys_call(SYS_GETRANDOM, rbuf, 8, 0);
+    let cfg = scratch() + 4096;
+    if netcfg_get(cfg) == 0 {
+        let src = read_u64(cfg + 64);
+        if src == 1 {
+            print_str("SSHD entropy=rdrand\r\n");
+        } else {
+            print_str("SSHD entropy=fallback-xorshift WARNING weak entropy (no RDRAND)\r\n");
+        }
+    }
+    let (hostkey0, hostpub0) = load_or_make_hostkey();
+    let hostkey = vcopy(&hostkey0);
+    let hostpub = vcopy(&hostpub0);
+    if hostkey.len() != 32 || hostpub.len() != 65 {
+        print_str("SSHD host key failed\r\n");
+        exit(1);
+    }
+    let ls = sys_call(SYS_SOCKET, 2, 1, 0);
+    if ls < 0 {
+        print_str("SSHD socket failed\r\n");
+        exit(1);
+    }
+    if sys_call(SYS_LISTEN, ls as usize, 22, 0) != 0 {
+        print_str("SSHD listen 22 failed\r\n");
+        exit(1);
+    }
+    print_str("SSHD listening on 22\r\n");
+    // One connection, then exit for supervisor restart (the
+    // process drops privileges during the session).
+    let mut child: i64 = -11;
+    while child < 0 {
+        child = sys_call(SYS_ACCEPT, ls as usize, 0, 0);
+        if child < 0 {
+            sleep_ms(100);
+        }
+    }
+    let peer = scratch() + 5120;
+    let mut peer_ip: usize = 0;
+    if sys_call(SYS_NETCFG, 2, child as usize, peer) == 0 {
+        peer_ip = read_u64(peer + 8) as usize;
+    }
+    let ok = handle_client(child as usize, &hostkey, &hostpub, peer_ip);
+    if !ok {
+        print_str("SSHD connection failed\r\n");
+    }
+    let _c = sys_call(SYS_SOCK_CLOSE, child as usize, 0, 0);
+    exit(0);
+}
+
+fn main() {
+    let mut buf: [u64; 1024];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    init_scratch(bp);
+    run();
+}

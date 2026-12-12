@@ -1,0 +1,269 @@
+// ---- /bin/cryptotest: freestanding crypto vectors (Phase D) ----
+// Proves extracted packages/crypto primitives run in ring 3:
+// SHA-256 and X25519 and P-256 base point against published
+// vectors, ChaCha20-Poly1305 / AES-GCM round-trips with
+// tamper rejection, deterministic ECDSA signing, and a
+// 200000-byte file write/read-back (FerFS chained indirect
+// blocks; the old format capped files at 136192 bytes).
+
+pub fn random_bytes(n: i32) -> Result<Vec<u8>, String> {
+    let mut buf: [u64; 128] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    let r = sys_call(SYS_GETRANDOM, bp, n as usize, 0);
+    if r != n as i64 {
+        return Err(String::from("cannot read random"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < n {
+        out.push(peek(bp, i as usize));
+        i += 1;
+    }
+    return Ok(out);
+}
+
+fn vcopy(v: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < v.len() {
+        out.push(v[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hexval(c: u8) -> i32 {
+    if c >= 48 && c <= 57 {
+        return (c - 48) as i32;
+    }
+    if c >= 97 && c <= 102 {
+        return (c - 97 + 10) as i32;
+    }
+    0
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i + 1 < s.len() {
+        out.push((hexval(s[i] as u8) * 16 + hexval(s[i + 1] as u8)) as u8);
+        i += 2;
+    }
+    out
+}
+
+fn bytes_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: i32 = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check(name: &str, ok: bool, fails: &mut i32) {
+    print_str("CRYPTO ");
+    print_str(name);
+    if ok {
+        print_str(" OK\r\n");
+    } else {
+        print_str(" FAIL\r\n");
+        *fails = *fails + 1;
+    }
+}
+
+fn run() {
+    let mut fails: i32 = 0;
+    // SHA-256("abc") published vector
+    let mut abc: Vec<u8> = Vec::new();
+    abc.push(97);
+    abc.push(98);
+    abc.push(99);
+    let digest = sha256(&abc);
+    let expect = unhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    check("sha256", bytes_eq(&digest, &expect), &mut fails);
+    // X25519 RFC 7748 Alice
+    let alice_priv = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let alice_pub = match x25519_base(&alice_priv) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let alice_pub_copy = vcopy(&alice_pub);
+    let alice_expect = unhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    if !bytes_eq(&alice_pub_copy, &alice_expect) {
+        print_str("CRYPTO x25519-base got len=");
+        print_num(alice_pub_copy.len() as usize);
+        print_str(" first=");
+        if alice_pub_copy.len() > 0 {
+            print_num(alice_pub_copy[0] as usize);
+        }
+        print_str("\r\n");
+    }
+    check("x25519-base", bytes_eq(&alice_pub_copy, &alice_expect), &mut fails);
+    let bob_pub = unhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    let shared = match x25519(&alice_priv, &bob_pub) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let shared_expect = unhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+    check("x25519-shared", bytes_eq(&shared, &shared_expect), &mut fails);
+    // ChaCha20-Poly1305 round-trip + tamper rejection
+    let key = match random_bytes(32) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let nonce = match random_bytes(12) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let mut msg: Vec<u8> = Vec::new();
+    let mut i: i32 = 0;
+    while i < 100 {
+        msg.push((i % 251) as u8);
+        i += 1;
+    }
+    let mut aad: Vec<u8> = Vec::new();
+    aad.push(1);
+    aad.push(2);
+    aad.push(3);
+    let ct = match chacha20_poly1305_encrypt(&key, &nonce, &msg, &aad) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let pt = match chacha20_poly1305_decrypt(&key, &nonce, &ct, &aad) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    check("chacha20-poly1305", bytes_eq(&pt, &msg) && ct.len() == 116, &mut fails);
+    let mut bad = ct;
+    if bad.len() > 0 {
+        let first = bad[0] ^ 1;
+        let mut rebuilt: Vec<u8> = Vec::new();
+        rebuilt.push(first);
+        let mut j: i32 = 1;
+        while j < bad.len() {
+            rebuilt.push(bad[j]);
+            j += 1;
+        }
+        bad = rebuilt;
+    }
+    let bad_pt = match chacha20_poly1305_decrypt(&key, &nonce, &bad, &aad) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    check("chacha20-poly1305-tamper", bad_pt.len() == 0, &mut fails);
+    // AES-128-GCM round-trip
+    let akey = match random_bytes(16) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let act = match aes_gcm_encrypt(&akey, &nonce, &msg, &aad) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let apt = match aes_gcm_decrypt(&akey, &nonce, &act, &aad) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    check("aes128-gcm", bytes_eq(&apt, &msg), &mut fails);
+    // P-256 base point: 1*G
+    let mut one: Vec<u8> = Vec::new();
+    let mut k: i32 = 0;
+    while k < 31 {
+        one.push(0);
+        k += 1;
+    }
+    one.push(1);
+    let g = match p256_base_mult(&one) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let g_expect = unhex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+    check("p256-base", bytes_eq(&g, &g_expect), &mut fails);
+    // ECDSA deterministic sign (RFC 6979): twice = same
+    let sig1 = match ecdsa_p256_sign(&one, &digest) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let sig2 = match ecdsa_p256_sign(&one, &digest) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    check("ecdsa-p256-sign", sig1.len() == 64 && bytes_eq(&sig1, &sig2), &mut fails);
+    // getrandom sanity: two draws differ
+    let r1 = match random_bytes(32) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    let r2 = match random_bytes(32) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    check("getrandom", r1.len() == 32 && !bytes_eq(&r1, &r2), &mut fails);
+    // Big file: 200000usize bytes pattern, write + read back
+    let buf = scratch();
+    let fd = open_str("/tmp/big.bin", OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC);
+    let mut big_ok = fd >= 0;
+    let mut written: usize = 0;
+    while big_ok && written < 200000usize {
+        let mut chunk: usize = 4000usize;
+        if written + chunk > 200000usize {
+            chunk = 200000usize - written;
+        }
+        let mut c: usize = 0;
+        while c < chunk {
+            poke(buf, c, ((written + c) % 251) as u8);
+            c += 1;
+        }
+        let n = sys_call(SYS_WRITE, fd as usize, buf, chunk);
+        if n != chunk as i64 {
+            big_ok = false;
+        }
+        written += chunk;
+    }
+    if fd >= 0 {
+        let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+    }
+    let rfd = open_str("/tmp/big.bin", OPEN_READ);
+    let mut read_total: usize = 0;
+    if rfd < 0 {
+        big_ok = false;
+    }
+    while big_ok && read_total < 200000usize {
+        let n = sys_call(SYS_READ, rfd as usize, buf, 4000);
+        if n <= 0 {
+            big_ok = false;
+            break;
+        }
+        let mut c: usize = 0;
+        while c < n as usize {
+            if peek(buf, c) != ((read_total + c) % 251) as u8 {
+                big_ok = false;
+            }
+            c += 1;
+        }
+        read_total += n as usize;
+    }
+    if rfd >= 0 {
+        let _c = sys_call(SYS_CLOSE, rfd as usize, 0, 0);
+    }
+    check("bigfile-200000", big_ok && read_total == 200000usize, &mut fails);
+    if fails == 0 {
+        print_str("CRYPTO ALL OK\r\n");
+        exit(0);
+    }
+    print_str("CRYPTO FAILURES\r\n");
+    exit(1);
+}
+
+fn main() {
+    let mut buf: [u64; 1024];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    init_scratch(bp);
+    run();
+}

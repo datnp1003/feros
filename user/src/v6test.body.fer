@@ -1,0 +1,310 @@
+// ---- /bin/v6test: IPv6 test program (Phase D) ----
+//   v6test [serve_secs]
+// Prints the link-local address, runs ::1 loopback UDP/TCP/
+// ICMPv6 echo tests, guest-initiated UDP + ICMPv6 echo to the
+// host link-local fe80::5054:ff:fe12:3457 (ND resolution),
+// then serves peer probes: UDP echo on 9111, TCP echo on 9110
+// for serve_secs (default 30). Exit 0 iff local tests pass.
+
+fn v6_addr(p: usize, hi: usize, lo: usize) {
+    let mut i: usize = 0;
+    while i < 8 {
+        poke(p, i, ((hi >> ((7usize - i) * 8)) & 255) as u8);
+        poke(p, 8usize + i, ((lo >> ((7usize - i) * 8)) & 255) as u8);
+        i += 1;
+    }
+}
+
+fn print_v6(hi: usize, lo: usize) {
+    // fe80::xxxx:xxxx:xxxx:xxxx style, no compression except ::
+    let mut g: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let gp: usize = unsafe { (&raw const g[0]) as usize };
+    let mut i: usize = 0;
+    while i < 4 {
+        write_u64(gp + i * 8, ((hi >> ((3usize - i) * 16)) & 65535) as u64);
+        write_u64(gp + (4usize + i) * 8, ((lo >> ((3usize - i) * 16)) & 65535) as u64);
+        i += 1;
+    }
+    i = 0;
+    let mut skipped = false;
+    while i < 8 {
+        let v = read_u64(gp + i * 8) as usize;
+        if v == 0 && !skipped && i > 0 && i < 4 {
+            // collapse the zero run in fe80::/64
+            print_str("::");
+            skipped = true;
+            while i < 8 && read_u64(gp + i * 8) == 0 {
+                i += 1;
+            }
+            continue;
+        }
+        if i > 0 && !skipped {
+            print_str(":");
+        }
+        if skipped && i > 0 {
+            // after :: the colon is already printed
+        }
+        // hex without leading zeros
+        let buf = scratch() + 7000;
+        let mut w: usize = 0;
+        let mut started = false;
+        let mut shift: usize = 12;
+        loop {
+            let d = (v >> shift) & 15;
+            if d != 0 || started || shift == 0 {
+                poke(buf, w, if d < 10 { (48usize + d) as u8 } else { (97usize + d - 10) as u8 });
+                w += 1;
+                started = true;
+            }
+            if shift == 0 {
+                break;
+            }
+            shift -= 4;
+        }
+        print_buf(buf, w);
+        if i + 1 < 8 && !skipped {
+            // colon printed at top of next iteration
+        }
+        if skipped && i + 1 < 8 {
+            print_str(":");
+        }
+        i += 1;
+    }
+}
+
+fn send_retry(s: usize, buf: usize, len: usize, tries: usize) -> bool {
+    let mut i: usize = 0;
+    while i < tries {
+        if sys_call(SYS_SEND, s, buf, len) == len as i64 {
+            return true;
+        }
+        i += 1;
+        sleep_ms(200);
+    }
+    false
+}
+
+fn recv_wait(s: usize, buf: usize, max: usize, tries: usize) -> i64 {
+    let mut i: usize = 0;
+    while i < tries {
+        let r = sys_call(SYS_RECV, s, buf, max);
+        if r > 0 {
+            return r;
+        }
+        if r == 0 {
+            return 0;
+        }
+        i += 1;
+        sleep_ms(100);
+    }
+    let neg: i64 = -11;
+    neg
+}
+
+fn buf_eq(a: usize, b: usize, len: usize) -> bool {
+    let mut i: usize = 0;
+    while i < len {
+        if peek(a, i) != peek(b, i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn run() {
+    let mut serve_secs: usize = 30;
+    if argc() >= 2 {
+        serve_secs = parse_num(argv_ptr(1), buf_len(argv_ptr(1)));
+    }
+    let cfg = scratch() + 4096;
+    if netcfg_get(cfg) != 0 {
+        print_str("V6 FAIL netcfg\r\n");
+        exit(1);
+    }
+    let hi = read_u64(cfg + 72) as usize;
+    let lo = read_u64(cfg + 80) as usize;
+    print_str("V6 link-local ");
+    print_v6(hi, lo);
+    print_str("\r\n");
+    let addr = scratch() + 4200;
+    let buf = scratch();
+    let rbuf = scratch() + 1024;
+    let mut ok_all = true;
+
+    // UDP ::1 loopback: receiver bound 9113, sender to ::1:9113.
+    let rs = sys_call(SYS_SOCKET, 10, 2, 0);
+    let ss = sys_call(SYS_SOCKET, 10, 2, 0);
+    let mut udp_ok = false;
+    if rs >= 0 && ss >= 0 {
+        let _b = sys_call(SYS_BIND, rs as usize, 9113, 0);
+        v6_addr(addr, 0, 1);
+        let _c = sys_call(SYS_CONNECT6, ss as usize, addr, 9113);
+        let n = buf_put_str(buf, 0, "LOOP6-UDP");
+        if send_retry(ss as usize, buf, n, 10) {
+            let r = recv_wait(rs as usize, rbuf, 64, 30);
+            udp_ok = r == n as i64 && buf_eq(buf, rbuf, n);
+        }
+    }
+    print_str(if udp_ok { "V6 UDP loopback OK\r\n" } else { "V6 UDP loopback FAIL\r\n" });
+    ok_all = ok_all && udp_ok;
+    if rs >= 0 { let _c = sys_call(SYS_SOCK_CLOSE, rs as usize, 0, 0); }
+    if ss >= 0 { let _c = sys_call(SYS_SOCK_CLOSE, ss as usize, 0, 0); }
+
+    // TCP ::1 loopback: listen 9114, connect, echo.
+    let ls = sys_call(SYS_SOCKET, 10, 1, 0);
+    let cs = sys_call(SYS_SOCKET, 10, 1, 0);
+    let mut tcp_ok = false;
+    if ls >= 0 && cs >= 0 {
+        let _l = sys_call(SYS_LISTEN, ls as usize, 9114, 0);
+        v6_addr(addr, 0, 1);
+        let mut conn: i64 = -11;
+        let mut tries: usize = 0;
+        while tries < 20 && conn != 0 {
+            conn = sys_call(SYS_CONNECT6, cs as usize, addr, 9114);
+            if conn != 0 {
+                sleep_ms(200);
+            }
+            tries += 1;
+        }
+        let mut child: i64 = -11;
+        tries = 0;
+        while tries < 30 && child < 0 {
+            child = sys_call(SYS_ACCEPT, ls as usize, 0, 0);
+            if child < 0 {
+                sleep_ms(100);
+            }
+            tries += 1;
+        }
+        if conn == 0 && child >= 0 {
+            let n = buf_put_str(buf, 0, "LOOP6-TCP");
+            if send_retry(cs as usize, buf, n, 20) {
+                let r = recv_wait(child as usize, rbuf, 64, 30);
+                if r == n as i64 && buf_eq(buf, rbuf, n) {
+                    if send_retry(child as usize, rbuf, n, 20) {
+                        let r2 = recv_wait(cs as usize, rbuf, 64, 30);
+                        tcp_ok = r2 == n as i64 && buf_eq(buf, rbuf, n);
+                    }
+                }
+            }
+            let _c = sys_call(SYS_SOCK_CLOSE, child as usize, 0, 0);
+        }
+    }
+    print_str(if tcp_ok { "V6 TCP loopback OK\r\n" } else { "V6 TCP loopback FAIL\r\n" });
+    ok_all = ok_all && tcp_ok;
+    if ls >= 0 { let _c = sys_call(SYS_SOCK_CLOSE, ls as usize, 0, 0); }
+    if cs >= 0 { let _c = sys_call(SYS_SOCK_CLOSE, cs as usize, 0, 0); }
+
+    // ICMPv6 echo ::1.
+    let is = sys_call(SYS_SOCKET, 10, 3, 0);
+    let mut icmp_ok = false;
+    if is >= 0 {
+        let _b = sys_call(SYS_BIND, is as usize, 4242, 0);
+        v6_addr(addr, 0, 1);
+        let _c = sys_call(SYS_CONNECT6, is as usize, addr, 0);
+        let n = buf_put_str(buf, 0, "LOOP6-PING");
+        if send_retry(is as usize, buf, n, 10) {
+            let r = recv_wait(is as usize, rbuf, 64, 30);
+            icmp_ok = r == n as i64 && buf_eq(buf, rbuf, n);
+        }
+        let _c2 = sys_call(SYS_SOCK_CLOSE, is as usize, 0, 0);
+    }
+    print_str(if icmp_ok { "V6 ICMP6 loopback OK\r\n" } else { "V6 ICMP6 loopback FAIL\r\n" });
+    ok_all = ok_all && icmp_ok;
+
+    // Guest-initiated to host link-local fe80::5054:ff:fe12:3457:
+    // UDP echo service on 9112 (peer) + ICMPv6 echo. These need
+    // ND resolution (NS/NA) on the wire.
+    let host_hi = hi;
+    let host_lo = 5788252520557196375usize; // 5054:00ff:fe12:3457 as u64
+    let us = sys_call(SYS_SOCKET, 10, 2, 0);
+    let mut host_udp_ok = false;
+    if us >= 0 {
+        v6_addr(addr, host_hi, host_lo);
+        let _c = sys_call(SYS_CONNECT6, us as usize, addr, 9112);
+        let n = buf_put_str(buf, 0, "PING6-REQ");
+        if send_retry(us as usize, buf, n, 40) {
+            let r = recv_wait(us as usize, rbuf, 64, 50);
+            let expect = scratch() + 2048;
+            let en = buf_put_str(expect, 0, "PONG6");
+            host_udp_ok = r == en as i64 && buf_eq(expect, rbuf, en);
+        }
+        let _c2 = sys_call(SYS_SOCK_CLOSE, us as usize, 0, 0);
+    }
+    print_str(if host_udp_ok { "V6 UDP host OK\r\n" } else { "V6 UDP host FAIL\r\n" });
+
+    let is2 = sys_call(SYS_SOCKET, 10, 3, 0);
+    let mut host_icmp_ok = false;
+    if is2 >= 0 {
+        let _b = sys_call(SYS_BIND, is2 as usize, 4243, 0);
+        v6_addr(addr, host_hi, host_lo);
+        let _c = sys_call(SYS_CONNECT6, is2 as usize, addr, 0);
+        let n = buf_put_str(buf, 0, "HOST6-PING");
+        if send_retry(is2 as usize, buf, n, 40) {
+            let r = recv_wait(is2 as usize, rbuf, 64, 50);
+            host_icmp_ok = r == n as i64 && buf_eq(buf, rbuf, n);
+        }
+        let _c2 = sys_call(SYS_SOCK_CLOSE, is2 as usize, 0, 0);
+    }
+    print_str(if host_icmp_ok { "V6 ICMP6 host OK\r\n" } else { "V6 ICMP6 host FAIL\r\n" });
+
+    // Serve peer probes: UDP 9111 echo, TCP 9110 echo.
+    let usrv = sys_call(SYS_SOCKET, 10, 2, 0);
+    let tsrv = sys_call(SYS_SOCKET, 10, 1, 0);
+    if usrv >= 0 {
+        let _b = sys_call(SYS_BIND, usrv as usize, 9111, 0);
+    }
+    if tsrv >= 0 {
+        let _l = sys_call(SYS_LISTEN, tsrv as usize, 9110, 0);
+    }
+    print_str("V6 serving 9111/udp 9110/tcp\r\n");
+    let deadline = ticks() + serve_secs * 100;
+    let mut child: i64 = -1;
+    while ticks() < deadline {
+        if usrv >= 0 {
+            let r = sys_call(SYS_RECV, usrv as usize, rbuf, 64);
+            if r > 0 {
+                // reply to the sender (peer addr recorded by kernel)
+                let peer = scratch() + 3072;
+                if sys_call(SYS_NETCFG, 2, usrv as usize, peer) == 0 {
+                    let phi = read_u64(peer + 24) as usize;
+                    let plo = read_u64(peer + 32) as usize;
+                    let pport = read_u64(peer + 16) as usize;
+                    v6_addr(addr, phi, plo);
+                    let _c = sys_call(SYS_CONNECT6, usrv as usize, addr, pport);
+                    let _s = sys_call(SYS_SEND, usrv as usize, rbuf, r as usize);
+                    print_str("V6 UDP echo served\r\n");
+                }
+            }
+        }
+        if tsrv >= 0 && child < 0 {
+            child = sys_call(SYS_ACCEPT, tsrv as usize, 0, 0);
+            if child >= 0 {
+                print_str("V6 TCP accepted\r\n");
+            }
+        }
+        if child >= 0 {
+            let r = sys_call(SYS_RECV, child as usize, rbuf, 64);
+            if r > 0 {
+                let _s = send_retry(child as usize, rbuf, r as usize, 20);
+                print_str("V6 TCP echo served\r\n");
+            } else if r == 0 {
+                let _c = sys_call(SYS_SOCK_CLOSE, child as usize, 0, 0);
+                child = -1;
+            }
+        }
+        sleep_ms(50);
+    }
+    print_str("V6 done\r\n");
+    if ok_all {
+        exit(0);
+    }
+    exit(1);
+}
+
+fn main() {
+    let mut buf: [u64; 1024];
+    let bp: usize = unsafe { (&raw const buf[0]) as usize };
+    init_scratch(bp);
+    run();
+}
