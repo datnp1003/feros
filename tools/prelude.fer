@@ -48,6 +48,17 @@ const SYS_INPUT: usize = 41;
 const SYS_SHM: usize = 42;
 const SYS_PIPE: usize = 43;
 const SYS_KILL: usize = 44;
+const SYS_STDIO_PIPE: usize = 45; // Desktop UI: stdio_pipe(op, ep)
+const KEY_UP: usize = 128;
+const KEY_DOWN: usize = 129;
+const KEY_LEFT: usize = 130;
+const KEY_RIGHT: usize = 131;
+const KEY_SHIFT_TAB: usize = 132;
+const KEY_PAGE_UP: usize = 133;
+const KEY_PAGE_DOWN: usize = 134;
+const KEY_HOME: usize = 135;
+const KEY_END: usize = 136;
+const KEY_DELETE: usize = 137;
 
 const OPEN_READ: usize = 0;
 const OPEN_WRITE: usize = 1;
@@ -101,6 +112,11 @@ fn print_buf(p: usize, len: usize) {
     let mut done: usize = 0;
     while done < len {
         let n = sys_call(SYS_WRITE, 1, p + done, len - done);
+        if n == -11 {
+            // EAGAIN: pipe/log ring full; wait for the reader.
+            sys_call(SYS_SLEEP, 10, 0, 0);
+            continue;
+        }
         if n <= 0 {
             break;
         }
@@ -228,6 +244,11 @@ fn read_line(buf: usize, max: usize, echo: bool) -> usize {
         let mut ch: [u64; 1] = [0u64];
         let cp: usize = unsafe { (&raw const ch[0]) as usize };
         let n = sys_call(SYS_READ, 0, cp, 1);
+        if n == -32 {
+            // EPIPE: stdio pipe closed (Terminal went away).
+            poke(buf, 0, 0u8);
+            return 999999;
+        }
         if n <= 0 {
             sys_call(SYS_SLEEP, 10, 0, 0);
             continue;
@@ -248,6 +269,9 @@ fn read_line(buf: usize, max: usize, echo: bool) -> usize {
                 }
             }
             continue;
+        }
+        if b < 32u8 || b >= 127u8 {
+            continue; // Esc/Tab/arrows etc. are not line input
         }
         if len + 1 < max {
             poke(buf, len, b);
@@ -491,6 +515,16 @@ fn pipe_connect(name: &str) -> i64 {
 
 fn pipe_accept(ep: usize) -> i64 {
     sys_call(SYS_PIPE, 2, ep, 0)
+}
+
+fn pipe_connect_buf(name: usize) -> i64 {
+    sys_call(SYS_PIPE, 1, name, 0)
+}
+
+// Redirect stdin (op 0), stdout+stderr (op 1) or both (op 2)
+// to connected pipe endpoint ep; op 3 clears the redirect.
+fn stdio_pipe(op: usize, ep: usize) -> i64 {
+    sys_call(SYS_STDIO_PIPE, op, ep, 0)
 }
 
 fn pipe_close(ep: usize) -> i64 {

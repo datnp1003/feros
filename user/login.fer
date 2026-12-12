@@ -336,6 +336,14 @@ fn exit(code: usize) {
 // still authenticate the next user, because SYS_AUTH + the
 // one-shot TA_AUTH grant is the only setuid path.
 
+fn zero_buf(p: usize, n: usize) {
+    let mut i: usize = 0;
+    while i < n {
+        poke(p, i, 0u8);
+        i += 1;
+    }
+}
+
 fn run() {
     let user = scratch();
     let pass = scratch() + 256;
@@ -349,10 +357,12 @@ fn run() {
         let plen = read_line(pass, 128, false);
         print_str("\r\n");
         if plen == 0 {
+            zero_buf(pass, 128);
             print_str("Login incorrect\r\n");
             continue;
         }
         let r = sys_call(SYS_AUTH, user, pass, 0);
+        zero_buf(pass, 128);
         if r < 0 {
             print_str("Login incorrect\r\n");
             sys_call(SYS_SLEEP, 1000, 0, 0);

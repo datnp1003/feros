@@ -440,8 +440,14 @@ fn run() {
     let _m = sys_call(SYS_MKDIR, home, 0, 0);
     let _c = sys_call(SYS_CHOWN, home, next_uid, next_uid);
     let _d = sys_call(SYS_CHMOD, home, 493, 0);
-    // Password (kernel hashes into /etc/shadow).
+    // Password (kernel hashes into /etc/shadow, Argon2id).
+    // It arrived via argv; zero that copy once used.
     let r = sys_call(SYS_SETPASS, name, pass, 0);
+    let mut zi: usize = 0;
+    while zi < 128 {
+        poke(pass, zi, 0u8);
+        zi += 1;
+    }
     if r < 0 {
         print_str("useradd: setpass failed\r\n");
         exit(1);

@@ -907,7 +907,8 @@ fn handle_client(s: usize, hostkey: &Vec<u8>, hostpub: &Vec<u8>, peer_ip: usize)
             user = uname;
             let mut ok = false;
             if str_eq(&method, "password") && n3 < pkt.len() {
-                let (password, _n4) = read_string(&pkt, n3 + 1);
+                let (password0, _n4) = read_string(&pkt, n3 + 1);
+                let mut password = password0;
                 // SYS_AUTH(user, password) deferred in kernel
                 let ubuf = scratch() + 4096;
                 let pbuf = scratch() + 4608;
@@ -921,6 +922,17 @@ fn handle_client(s: usize, hostkey: &Vec<u8>, hostpub: &Vec<u8>, peer_ip: usize)
                         tries += 1;
                         sleep_ms(200);
                     }
+                }
+                // Zero the password copies (scratch + Vec).
+                let mut zi: usize = 0;
+                while zi < 512 {
+                    poke(pbuf, zi, 0u8);
+                    zi += 1;
+                }
+                let mut zj: i32 = 0;
+                while zj < password.len() {
+                    password[zj] = 0;
+                    zj += 1;
                 }
                 if r >= 0 {
                     uid = (r as usize) & 4294967295;

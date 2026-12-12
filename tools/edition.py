@@ -75,6 +75,10 @@ PACKAGES = {
     "login":     ("optional", ["sh"], "/bin/login console login (Phase C)"),
     "useradd":   ("optional", [], "/bin/useradd create user (Phase C)"),
     "passwd":    ("optional", [], "/bin/passwd change password (Phase C)"),
+    "setup":     ("optional", ["login", "sh"],
+                  "/bin/setup first-time setup wizard (console session "
+                  "leader until accounts exist; Desktop GUI wizard "
+                  "shares its core)"),
     "ferra-pkg": ("optional", [], "/bin/ferra-pkg package manager (Phase C)"),
     "fw":        ("optional", ["networking"], "/bin/fw firewall tool (Phase C)"),
     "cron":      ("optional", [], "/bin/cron cron daemon (Phase C)"),
@@ -86,13 +90,13 @@ PACKAGES = {
     "fail2ban":  ("optional", ["networking"], "/bin/fail2ban auth ban daemon (Phase D)"),
     "cryptotest": ("optional", [], "/bin/cryptotest crypto vectors + big file (Phase D)"),
     "guitest":   ("optional", ["virtio-gpu"],
-                  "/bin/guitest Phase E gate program (fb/input/shm/pipe)"),
+                  "/bin/guitest Phase E gate program (tests/guitest/)"),
     "display-server": ("optional", ["virtio-gpu"],
                        "/bin/display-server compositor service (Phase E)"),
     "desktop":   ("optional", ["display-server"],
-                  "/bin/desktop shell client, vendored ui toolkit (Phase E)"),
+                  "/bin/desktop shell client (gui/desktop/ + gui/apps/ + gui/ui/)"),
     "gui-apps":  ("optional", ["display-server"],
-                  "/bin/gui-apps second GUI client window (Phase E)"),
+                  "/bin/gui-apps second GUI client window (gui/apps/)"),
 }
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")

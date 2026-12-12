@@ -14,8 +14,16 @@ mkdir -p build/phased
 gate() {  # scenario
     echo "== Phase D: $1 =="
     ./scripts/build.sh > build/phased/build.log 2>&1
+    # Disk without the setup package: the full Server image
+    # runs first-time setup on a fresh disk, so there is no
+    # shell prompt for these gates to drive (same pattern as
+    # tests/qemu/phasec.sh). Everything else from the Server
+    # edition is installed.
+    python3 tools/mkferfs.py \
+        --packages shell,hello,args,nettest,dnstest,netlisten,httpd,sh,login,useradd,passwd,ferra-pkg,fw,cron,dhcp,resolve,v6test,httpsd,sshd,fail2ban,cryptotest \
+        build/phased/phased.img > build/phased/mkferfs.log
     python3 tests/host/phased-drive.py "$1" \
-        --kernel build/feros.elf --disk build/test-disk.img --port 18099
+        --kernel build/feros.elf --disk build/phased/phased.img --port 18099
 }
 
 case "${1:-all}" in

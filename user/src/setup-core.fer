@@ -1,0 +1,522 @@
+// setup-core.fer — shared first-time-setup core (2026-12-12).
+// Included by tools/gen-user.py into BOTH the console wizard
+// (/bin/setup, user/src/setup.body.fer) and the Desktop shell
+// GUI wizard (gui/desktop/desktop.body.fer), so the two front
+// ends cannot drift: same trigger condition, same validation,
+// same account/config writes. Front ends only collect fields.
+//
+// Trigger: setup is needed when /etc/setup.conf has no done=1
+// AND the accounts are not already configured (an ordinary
+// user uid>=1000 exists AND root has a password). Release
+// images ship root/www locked ("!" in /etc/shadow) and no
+// ordinary user, so first boot always runs setup. A legacy
+// disk where a user was created by hand (useradd + passwd)
+// does not re-run setup. A half-finished setup (user created,
+// root still locked, no marker) re-runs; su_apply is
+// idempotent for an existing username.
+//
+// Writes (all as root, before any privilege drop):
+//   /etc/passwd   append first user (uid = max(1000, max+1))
+//   /home/<user>  mkdir, chown user, mode 0755
+//   /etc/shadow   via SYS_SETPASS only (kernel hashes with
+//                 Argon2id, PHC string format; this code never
+//                 reads or writes hashes — except
+//                 su_root_has_password, which checks only
+//                 that a usable root line exists)
+//   /etc/hostname chosen hostname
+//   network       static: /etc/net.conf + /etc/resolv.conf +
+//                 SYS_NETCFG set/announce; DHCP: choice is
+//                 recorded and the caller runs /bin/dhcp
+//                 (su_run_dhcp), which persists the lease
+//   /etc/setup.conf  done=1 + choices, written LAST
+// Password buffers are the caller's; front ends zero them
+// after su_apply returns. Nothing here logs a password.
+//
+// `work` is a caller-provided 4096-byte scratch buffer:
+//   +0    2048  file content buffer
+//   +2048 512   line / argv strings
+//   +2560 256   path buffer
+//   +2816 256   misc (argv block for su_run_dhcp)
+//   +3072 64    scan results (u64 words)
+
+// File I/O with EAGAIN retry: a contended file syscall returns
+// -11 while another task holds the FS lock (httpsd/sshd write
+// certs and host keys during first boot, exactly when setup
+// runs), so every setup read/write retries for up to ~5 s.
+// Without this the GUI wizard failed at /etc/hostname (-5)
+// after the passwords were already set (desktop-ui gate,
+// 2026-12-12); a failed /etc/passwd read would be worse.
+fn su_read_file(path: &str, buf: usize, cap: usize) -> i64 {
+    let mut r = read_file(path, buf, cap);
+    let mut tries: usize = 0;
+    while r == -11 && tries < 100 {
+        sleep_ms(50);
+        r = read_file(path, buf, cap);
+        tries += 1;
+    }
+    r
+}
+
+fn su_write_file(path: &str, buf: usize, len: usize, mode: usize) -> i64 {
+    let mut r = write_file(path, buf, len, mode);
+    let mut tries: usize = 0;
+    while r == -11 && tries < 100 {
+        sleep_ms(50);
+        r = write_file(path, buf, len, mode);
+        tries += 1;
+    }
+    r
+}
+
+fn su_zero(p: usize, n: usize) {
+    let mut i: usize = 0;
+    while i < n {
+        poke(p, i, 0u8);
+        i += 1;
+    }
+}
+
+fn su_put_num(p: usize, off: usize, n: usize) -> usize {
+    if n == 0 {
+        poke(p, off, 48u8);
+        poke(p, off + 1, 0u8);
+        return off + 1;
+    }
+    let mut digits: usize = 0;
+    let mut t = n;
+    while t > 0 {
+        digits += 1;
+        t /= 10;
+    }
+    let mut i = digits;
+    t = n;
+    while i > 0 {
+        i -= 1;
+        poke(p, off + i, (48usize + t % 10) as u8);
+        t /= 10;
+    }
+    poke(p, off + digits, 0u8);
+    off + digits
+}
+
+// True when buf[0..len] starts a line equal to `line`
+// (without the newline). Used for setup.conf keys.
+fn su_has_line(buf: usize, len: usize, line: &str) -> bool {
+    let want = line.len() as usize;
+    let mut pos: usize = 0;
+    while pos < len {
+        let mut eol = pos;
+        while eol < len && peek(buf, eol) != 10u8 {
+            eol += 1;
+        }
+        if eol - pos == want {
+            let mut same = true;
+            let mut q: usize = 0;
+            while q < want {
+                if peek(buf, pos + q) != line[q] as u8 {
+                    same = false;
+                }
+                q += 1;
+            }
+            if same {
+                return true;
+            }
+        }
+        pos = eol + 1;
+    }
+    false
+}
+
+fn su_valid_username(p: usize) -> bool {
+    let len = buf_len(p);
+    if len == 0 || len > 32 {
+        return false;
+    }
+    if buf_eq_str(p, len, "root") || buf_eq_str(p, len, "www") {
+        return false;
+    }
+    let first = peek(p, 0);
+    if !((first >= 97u8 && first <= 122u8) || first == 95u8) {
+        return false;
+    }
+    let mut i: usize = 1;
+    while i < len {
+        let b = peek(p, i);
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8;
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn su_valid_hostname(p: usize) -> bool {
+    let len = buf_len(p);
+    if len == 0 || len > 63 {
+        return false;
+    }
+    if peek(p, 0) == 45u8 || peek(p, len - 1) == 45u8 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        let b = peek(p, i);
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8;
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// 6..64 printable ASCII (space excluded: it breaks the
+// console prompts and shell arguments; documented limit).
+fn su_valid_password(p: usize) -> bool {
+    let len = buf_len(p);
+    if len < 6 || len > 64 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        let b = peek(p, i);
+        if b < 33u8 || b > 126u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn su_buf_eq(a: usize, b: usize) -> bool {
+    let la = buf_len(a);
+    if la != buf_len(b) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < la {
+        if peek(a, i) != peek(b, i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Scan /etc/passwd. Results at work+3072 (u64 words):
+//   +0 has_ordinary (uid>=1000 exists), +8 uid of `username`
+//   (0 = absent), +16 max uid seen.
+fn su_scan_accounts(work: usize, username: usize) {
+    let res = work + 3072;
+    write_u64(res, 0u64);
+    write_u64(res + 8, 0u64);
+    write_u64(res + 16, 0u64);
+    let buf = work;
+    let n = su_read_file("/etc/passwd", buf, 2048);
+    if n <= 0 {
+        return;
+    }
+    let total = n as usize;
+    let ulen = buf_len(username);
+    let mut pos: usize = 0;
+    while pos < total {
+        let mut eol = pos;
+        while eol < total && peek(buf, eol) != 10u8 {
+            eol += 1;
+        }
+        let mut colon = pos;
+        while colon < eol && peek(buf, colon) != 58u8 {
+            colon += 1;
+        }
+        let mut colons: usize = 0;
+        let mut uid: usize = 0;
+        let mut i = pos;
+        while i < eol {
+            let b = peek(buf, i);
+            if b == 58u8 {
+                colons += 1;
+            } else if colons == 2 && b >= 48u8 && b <= 57u8 {
+                uid = uid * 10 + (b - 48u8) as usize;
+            }
+            i += 1;
+        }
+        if uid >= 1000 {
+            write_u64(res, 1u64);
+        }
+        if uid > (read_u64(res + 16) as usize) {
+            write_u64(res + 16, uid as u64);
+        }
+        if ulen > 0 && colon - pos == ulen {
+            let mut same = true;
+            let mut q: usize = 0;
+            while q < ulen {
+                if peek(buf, pos + q) != peek(username, q) {
+                    same = false;
+                }
+                q += 1;
+            }
+            if same {
+                write_u64(res + 8, uid as u64);
+            }
+        }
+        pos = eol + 1;
+    }
+}
+
+// Root has a usable password? Reads /etc/shadow (root only)
+// and checks only for a "root:$argon2id$" line prefix (or a
+// legacy "root:feros1:" line on a pre-Argon2id disk, which
+// the kernel upgrades on first login); the hash itself is
+// never copied, compared or logged here.
+fn su_line_has_prefix(buf: usize, pos: usize, total: usize, prefix: &str) -> bool {
+    let plen = prefix.len() as usize;
+    if pos + plen > total {
+        return false;
+    }
+    let mut q: usize = 0;
+    while q < plen {
+        if peek(buf, pos + q) != prefix[q] as u8 {
+            return false;
+        }
+        q += 1;
+    }
+    true
+}
+
+fn su_root_has_password(work: usize) -> bool {
+    let buf = work;
+    let n = su_read_file("/etc/shadow", buf, 2048);
+    if n <= 0 {
+        return false;
+    }
+    let total = n as usize;
+    let mut pos: usize = 0;
+    while pos < total {
+        if su_line_has_prefix(buf, pos, total, "root:$argon2id$")
+            || su_line_has_prefix(buf, pos, total, "root:feros1:")
+        {
+            return true;
+        }
+        while pos < total && peek(buf, pos) != 10u8 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    false
+}
+
+fn su_setup_done(work: usize) -> bool {
+    let buf = work;
+    let n = su_read_file("/etc/setup.conf", buf, 2048);
+    if n <= 0 {
+        return false;
+    }
+    su_has_line(buf, n as usize, "done=1")
+}
+
+// Desktop wallpaper choice recorded by setup (default waves).
+fn su_wallpaper_flat(work: usize) -> bool {
+    let buf = work;
+    let n = su_read_file("/etc/setup.conf", buf, 2048);
+    if n <= 0 {
+        return false;
+    }
+    su_has_line(buf, n as usize, "wallpaper=flat")
+}
+
+fn su_setup_needed(work: usize) -> bool {
+    if su_setup_done(work) {
+        return false;
+    }
+    // Empty username buffer: scan only for ordinary users.
+    let empty = work + 2560;
+    poke(empty, 0, 0u8);
+    su_scan_accounts(work, empty);
+    let has_ordinary = read_u64(work + 3072) as usize;
+    if has_ordinary == 1 && su_root_has_password(work) {
+        return false;
+    }
+    true
+}
+
+// Apply a completed wizard. netmode: 0 = DHCP, 1 = static
+// (ip/mask/gw/dns packed by parse_ip). wallpaper: 0 = waves,
+// 1 = flat. Returns 0, or a negative step code:
+//   -1 validation, -2 passwd write, -3 user setpass,
+//   -4 root setpass, -5 hostname/setup.conf write,
+//   -6 static network write.
+fn su_apply(
+    work: usize,
+    rootpass: usize,
+    username: usize,
+    userpass: usize,
+    hostname: usize,
+    netmode: usize,
+    ip: usize,
+    mask: usize,
+    gw: usize,
+    dns: usize,
+    wallpaper: usize,
+) -> i64 {
+    if !su_valid_username(username)
+        || !su_valid_hostname(hostname)
+        || !su_valid_password(rootpass)
+        || !su_valid_password(userpass)
+    {
+        return -1;
+    }
+    if netmode == 1 && (ip == 0 || mask == 0) {
+        return -1;
+    }
+    let buf = work;
+    su_scan_accounts(work, username);
+    let mut uid = read_u64(work + 3072 + 8) as usize;
+    if uid == 0 {
+        // Append "name:x:uid:uid:/home/name:/bin/sh" to passwd.
+        uid = (read_u64(work + 3072 + 16) as usize) + 1;
+        if uid < 1000 {
+            uid = 1000;
+        }
+        let n = su_read_file("/etc/passwd", buf, 2048);
+        let mut off: usize = 0;
+        if n > 0 {
+            off = n as usize;
+            if off > 0 && peek(buf, off - 1) != 10u8 {
+                poke(buf, off, 10u8);
+                off += 1;
+            }
+        }
+        off = buf_put_buf(buf, off, username, buf_len(username));
+        off = buf_put_str(buf, off, ":x:");
+        off = su_put_num(buf, off, uid);
+        poke(buf, off, 58u8);
+        off += 1;
+        off = su_put_num(buf, off, uid);
+        off = buf_put_str(buf, off, ":/home/");
+        off = buf_put_buf(buf, off, username, buf_len(username));
+        off = buf_put_str(buf, off, ":/bin/sh\n");
+        if su_write_file("/etc/passwd", buf, off, 420) < 0 {
+            return -2;
+        }
+    }
+    // Home directory owned by the user (exists on re-run).
+    let home = work + 2560;
+    let mut hoff = buf_put_str(home, 0, "/home/");
+    hoff = buf_put_buf(home, hoff, username, buf_len(username));
+    let _m = sys_call(SYS_MKDIR, home, 0, 0);
+    let _c = sys_call(SYS_CHOWN, home, uid, uid);
+    let _d = sys_call(SYS_CHMOD, home, 493, 0);
+    // Passwords: kernel hashes into /etc/shadow (Argon2id).
+    let mut r = sys_call(SYS_SETPASS, username, userpass, 0);
+    let mut tries: usize = 0;
+    while r == -11 && tries < 100 {
+        sleep_ms(50);
+        r = sys_call(SYS_SETPASS, username, userpass, 0);
+        tries += 1;
+    }
+    if r < 0 {
+        return -3;
+    }
+    let root_name = work + 2816;
+    let _rn = buf_put_str(root_name, 0, "root");
+    r = sys_call(SYS_SETPASS, root_name, rootpass, 0);
+    tries = 0;
+    while r == -11 && tries < 100 {
+        sleep_ms(50);
+        r = sys_call(SYS_SETPASS, root_name, rootpass, 0);
+        tries += 1;
+    }
+    if r < 0 {
+        return -4;
+    }
+    // Hostname.
+    let line = work + 2048;
+    let mut loff = buf_put_buf(line, 0, hostname, buf_len(hostname));
+    poke(line, loff, 10u8);
+    loff += 1;
+    if su_write_file("/etc/hostname", line, loff, 420) < 0 {
+        return -5;
+    }
+    // Static network: persist + apply now. DHCP: the caller
+    // runs /bin/dhcp after this returns; it persists the lease
+    // to /etc/net.conf + /etc/resolv.conf itself.
+    if netmode == 1 {
+        let mut off = buf_put_str(buf, 0, "ip ");
+        off = buf_put_ip(buf, off, ip);
+        off = buf_put_str(buf, off, "\nmask ");
+        off = buf_put_ip(buf, off, mask);
+        off = buf_put_str(buf, off, "\ngw ");
+        off = buf_put_ip(buf, off, gw);
+        off = buf_put_str(buf, off, "\ndns ");
+        off = buf_put_ip(buf, off, dns);
+        off = buf_put_str(buf, off, "\nlease 0\n");
+        if su_write_file("/etc/net.conf", buf, off, 420) < 0 {
+            return -6;
+        }
+        if dns != 0 {
+            let mut roff = buf_put_str(buf, 0, "nameserver ");
+            roff = buf_put_ip(buf, roff, dns);
+            poke(buf, roff, 10u8);
+            roff += 1;
+            if su_write_file("/etc/resolv.conf", buf, roff, 420) < 0 {
+                return -6;
+            }
+        }
+        let _s = sys_call(SYS_NETCFG, 1, ip | (mask << 32), gw | (dns << 32));
+        let _a = sys_call(SYS_NETCFG, 3, 0, 0);
+    }
+    // Completion marker LAST: a crash before this point
+    // re-runs setup on the next boot (idempotent above).
+    let mut off = buf_put_str(buf, 0, "done=1\nhostname=");
+    off = buf_put_buf(buf, off, hostname, buf_len(hostname));
+    if netmode == 1 {
+        off = buf_put_str(buf, off, "\nnetwork=static\n");
+    } else {
+        off = buf_put_str(buf, off, "\nnetwork=dhcp\n");
+    }
+    if wallpaper == 1 {
+        off = buf_put_str(buf, off, "wallpaper=flat\n");
+    } else {
+        off = buf_put_str(buf, off, "wallpaper=waves\n");
+    }
+    off = buf_put_str(buf, off, "user=");
+    off = buf_put_buf(buf, off, username, buf_len(username));
+    poke(buf, off, 10u8);
+    off += 1;
+    if su_write_file("/etc/setup.conf", buf, off, 420) < 0 {
+        return -5;
+    }
+    0
+}
+
+// Run /bin/dhcp (10 s timeout) and return its exit code
+// (0 = lease applied, 2 = no server, static kept).
+fn su_run_dhcp(work: usize) -> i64 {
+    let s0 = work + 2048;
+    let s1 = work + 2176;
+    let path = work + 2304;
+    let argv = work + 2816;
+    let _a0 = buf_put_str(s0, 0, "dhcp");
+    let _a1 = buf_put_str(s1, 0, "10");
+    let _pp = buf_put_str(path, 0, "/bin/dhcp");
+    write_u64(argv, s0 as u64);
+    write_u64(argv + 8, s1 as u64);
+    let mut id = sys_call(SYS_EXEC, path, argv, 2);
+    let mut tries: usize = 0;
+    while id == -11 && tries < 100 {
+        sleep_ms(50);
+        id = sys_call(SYS_EXEC, path, argv, 2);
+        tries += 1;
+    }
+    if id < 0 {
+        return -1;
+    }
+    sys_call(SYS_WAIT, id as usize, 0, 0)
+}

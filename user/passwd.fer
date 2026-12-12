@@ -334,6 +334,14 @@ fn exit(code: usize) {
 // root may set anyone's). Non-root: prompts for the current
 // password, SYS_AUTH, then SYS_SETPASS with the new one.
 
+fn zero_buf(p: usize, n: usize) {
+    let mut i: usize = 0;
+    while i < n {
+        poke(p, i, 0u8);
+        i += 1;
+    }
+}
+
 fn run() {
     if argc() < 2 {
         print_str("usage: passwd <name>\r\n");
@@ -346,6 +354,7 @@ fn run() {
         let _l = read_line(pass, 128, false);
         print_str("\r\n");
         let r = sys_call(SYS_AUTH, name, pass, 0);
+        zero_buf(pass, 128);
         if r < 0 {
             print_str("passwd: authentication failed\r\n");
             exit(1);
@@ -355,10 +364,12 @@ fn run() {
     let nlen = read_line(pass, 128, false);
     print_str("\r\n");
     if nlen == 0 {
+        zero_buf(pass, 128);
         print_str("passwd: empty password refused\r\n");
         exit(1);
     }
     let r = sys_call(SYS_SETPASS, name, pass, 0);
+    zero_buf(pass, 128);
     if r < 0 {
         print_str("passwd: failed\r\n");
         exit(1);

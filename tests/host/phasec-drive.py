@@ -195,9 +195,11 @@ def sc_users(a):
     r.note(ok and b"alice:x:1000:1000:/home/alice:/bin/sh" in out,
            "/etc/passwd has alice")
     ok, out = g.cmd("cat /etc/shadow", "feros$ ")
-    r.note(ok and b"alice:feros1:20000:" in out
-           and b"secret1" not in out,
-           "/etc/shadow has salted iterated hash, no plaintext")
+    r.note(ok and b"alice:$argon2id$v=19$m=8192,t=2,p=1$" in out
+           and b"secret1" not in out and b"feros1" not in out,
+           "/etc/shadow has Argon2id PHC hash, no plaintext")
+    r.note(b"ARGON2ID RFC9106 vector PASS" in g.buf,
+           "Argon2id RFC 9106 test vector passes at boot")
     rc = g.halt()
     r.note(rc == 33, "boot1 halt -> exit 33", f"exit={rc}")
     save_log(g, "users-boot1")
@@ -231,7 +233,7 @@ def sc_users(a):
     r.note(ok and b"alice note" in out, "alice reads own file")
     ok, out = g.cmd("cat /etc/shadow", "feros$ ")
     r.note(ok and b"permission denied" in out
-           and b"feros1" not in out,
+           and b"argon2id" not in out,
            "alice cannot read /etc/shadow")
     ok, out = g.cmd("halt", "feros$ ")
     r.note(ok and b"root only" in out, "alice cannot halt")
@@ -502,8 +504,74 @@ def sc_ab(a):
     return r.summary("ab")
 
 
+
+def sc_migrate(a):
+    """Legacy feros1 shadow entries verify once and upgrade
+    to Argon2id on successful login (disk seeded by
+    phasec.sh gate_migrate: alice/secret1, root/rootpass1,
+    both feros1)."""
+    r = Results()
+    g = Guest(a.kernel, a.disk, a.port)
+    ok = g.wait_for(b"FerOS login: ", 120, whole=True)
+    r.note(ok, "login prompt on legacy disk")
+    r.note(b"ARGON2ID RFC9106 vector PASS" in g.buf,
+           "Argon2id RFC 9106 test vector passes at boot")
+    # Wrong password: rejected, no upgrade.
+    g.send("alice")
+    g.wait_for(b"Password: ", 30)
+    g.send("wrongpass")
+    ok = g.wait_for(b"Login incorrect", 60)
+    r.note(ok and b"upgraded to argon2id" not in g.buf,
+           "wrong legacy password rejected, no upgrade")
+    # Correct legacy password: logs in and upgrades.
+    g.wait_for(b"FerOS login: ", 30)
+    g.send("alice")
+    g.wait_for(b"Password: ", 30)
+    t0 = time.time()
+    g.send("secret1")
+    ok = g.wait_for(b"Welcome, alice (uid=1000)", 90)
+    r.note(ok, "legacy feros1 password still logs in",
+           f"auth_ms={int((time.time()-t0)*1000)}")
+    r.note(b"auth: feros1 entry upgraded to argon2id" in g.buf,
+           "feros1 entry upgraded to Argon2id on login")
+    g.wait_for(b"feros$ ", 30)
+    m = g.mark()
+    g.send("logout")
+    ok = g.wait_for(b"FerOS login: ", 30, start=m)
+    r.note(ok, "logout returns to login prompt")
+    # Second login goes through the Argon2id path.
+    g.send("alice")
+    g.wait_for(b"Password: ", 30)
+    t0 = time.time()
+    g.send("secret1")
+    ok = g.wait_for(b"Welcome, alice (uid=1000)", 90)
+    r.note(ok, "upgraded Argon2id password logs in",
+           f"auth_ms={int((time.time()-t0)*1000)}")
+    g.wait_for(b"feros$ ", 30)
+    m = g.mark()
+    g.send("logout")
+    g.wait_for(b"FerOS login: ", 30, start=m)
+    # Root legacy entry upgrades too; root can then read
+    # shadow and confirm no feros1 remains.
+    g.send("root")
+    g.wait_for(b"Password: ", 30)
+    g.send("rootpass1")
+    ok = g.wait_for(b"Welcome, root (uid=0)", 90)
+    r.note(ok, "legacy root password logs in")
+    g.wait_for(b"feros$ ", 30)
+    ok, out = g.cmd("cat /etc/shadow", "feros# ")
+    r.note(ok and out.count(b"$argon2id$v=19$m=8192,t=2,p=1$") == 2
+           and b"feros1" not in out
+           and b"secret1" not in out and b"rootpass1" not in out,
+           "shadow fully migrated to Argon2id PHC, no plaintext")
+    rc = g.halt()
+    r.note(rc == 33, "halt -> QEMU exit 33", f"exit={rc}")
+    save_log(g, "migrate")
+    return r.summary("migrate")
+
+
 SCENARIOS = {"services": sc_services, "users": sc_users,
-             "pkg": sc_pkg, "firewall": sc_firewall, "cron": sc_cron, "ab": sc_ab}
+             "migrate": sc_migrate, "pkg": sc_pkg, "firewall": sc_firewall, "cron": sc_cron, "ab": sc_ab}
 
 
 def main():

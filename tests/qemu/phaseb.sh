@@ -64,18 +64,48 @@ def main():
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = b""; t0 = time.time(); prompt = False
+    # Fresh edition images boot into first-time setup
+    # (docs/SETUP.md): drive the console wizard (Desktop
+    # without a GPU: Enter takes over from the GUI wizard),
+    # then log in as root. Variants without the setup package
+    # (nonet) boot straight to the recovery shell instead.
+    steps = [(b"press Enter here", b"\n"),
+             (b"Root password: ", b"rootpass1\n"),
+             (b"Confirm password: ", b"rootpass1\n"),
+             (b"Username for the first user: ", b"alice\n"),
+             (b"User password: ", b"secret1\n"),
+             (b"Confirm password: ", b"secret1\n"),
+             (b"Hostname [feros]: ", b"\n"),
+             (b"Choice [1]: ", b"\n"),
+             (b"FerOS login: ", b"root\n"),
+             (b"Password: ", b"rootpass1\n")]
+    step = 0; pos = 0
     try:
-        while time.time() - t0 < 150:
+        while time.time() - t0 < 240:
             r, _, _ = select.select([p.stdout], [], [], 0.5)
             if r:
                 chunk = os.read(p.stdout.fileno(), 65536)
                 if not chunk:
                     break
                 buf += chunk
-                if b"feros$ " in buf and (a.httpd == "off"
+            if step < len(steps):
+                want, send = steps[step]
+                # The Enter step only applies to the Desktop
+                # edition; skip it once the wizard prompts.
+                if step == 0 and b"Root password: " in buf[pos:]:
+                    step += 1
+                    continue
+                idx = buf.find(want, pos)
+                if idx >= 0:
+                    pos = idx + len(want)
+                    p.stdin.write(send); p.stdin.flush()
+                    step += 1
+                    time.sleep(0.3)
+                    continue
+            if b"feros$ " in buf[pos:] and (a.httpd == "off"
                                           or b"HTTPD listening" in buf):
-                    prompt = True
-                    break
+                prompt = True
+                break
             if p.poll() is not None:
                 break
         note(prompt, "shell prompt" + (" + HTTPD listening" if a.httpd == "on" else ""),

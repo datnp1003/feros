@@ -86,6 +86,10 @@ fi
 # default paths (build/args.elf, build/nettest.elf,
 # build/dnstest.elf, build/netlisten.elf, build/httpd.elf), so the F7 socket
 # test runs from /bin/nettest and the F8 web server from /bin/httpd.
+# Minimal self-test image: the default package subset has no
+# setup/login, so the kernel uses the embedded recovery shell
+# (first-time setup only intercepts edition images that ship
+# /bin/setup — see docs/SETUP.md and tests/qemu/setup.sh).
 python3 tools/mkferfs.py build/test-disk.img build/hello.elf
 
 echo "== Gate 1: serial + F1/F2 self-tests =="
@@ -267,6 +271,10 @@ done
 case "$OUT" in
     *"F8 self-test: 3/3 passed"*) echo "ok   F8 self-test 3/3 passed" ;;
     *) echo "FAIL F8 self-test did not report 3/3 passed"; exit 1 ;;
+esac
+case "$OUT" in
+    *"ARGON2ID RFC9106 vector PASS"*) echo "ok   Argon2id RFC 9106 test vector passed" ;;
+    *) echo "FAIL Argon2id RFC 9106 test vector line missing"; exit 1 ;;
 esac
 case "$OUT" in
     *"f8 skipped=0"*)

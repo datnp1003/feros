@@ -73,9 +73,11 @@ SB_VERSION = 64
 SB_ROOT = 72
 
 # Phase C default account/config files. root and www are locked
-# ("!" in shadow = no password login); the first ordinary user is
-# created with useradd, which is also what turns the login prompt
-# on (see PHASE-C.md). www (uid/gid 80) runs httpd.
+# ("!" in shadow = no password login) and there is no
+# /etc/setup.conf, so an edition image with the setup package
+# runs first-time setup on first boot (docs/SETUP.md); images
+# without it keep the recovery-shell/login behaviour.
+# www (uid/gid 80) runs httpd.
 DEFAULT_PASSWD = (b"root:x:0:0:/root:/bin/sh\n"
                   b"www:x:80:80:/www:/bin/sh\n")
 DEFAULT_SHADOW = b"root:!:0:0\nwww:!:0:0\n"
@@ -138,11 +140,15 @@ class Image:
             struct.pack_into("<I", self.buf, off + 56 + i * 4, s)
 
     def write_dirent(self, block, slot, name, ino, kind):
-        if len(name) > NAME_MAX:
+        encoded = name.encode()
+        if len(encoded) > NAME_MAX:
             raise RuntimeError(f"mkferfs: name too long: {name}")
         off = block * SECTOR + slot * DIRENT_SIZE
         self.buf[off:off + NAME_MAX] = b"\x00" * NAME_MAX
-        self.buf[off:off + len(name)] = name.encode()
+        # Byte length, not character count: a UTF-8 name
+        # (e.g. the Vietnamese sample) assigned with a
+        # character-length slice would grow the image.
+        self.buf[off:off + len(encoded)] = encoded
         struct.pack_into("<I", self.buf, off + 48, ino)
         self.buf[off + 52] = kind
 
@@ -368,6 +374,17 @@ def main():
         ensure_dir("/etc/ssh", 0, 0, 0o700)
     if "display-server" in packages:
         add_file("/etc/services/display-server.svc", DISPLAY_SVC)
+    if "desktop" in packages:
+        # Desktop assets (wallpaper + icons) from rootfs/share/feros.
+        share_dir = os.path.join(os.path.dirname(
+            os.path.abspath(www_dir)), "share", "feros")
+        ensure_dir("/share", 0, 0, 0o755)
+        ensure_dir("/share/feros", 0, 0, 0o755)
+        if os.path.isdir(share_dir):
+            for name in sorted(os.listdir(share_dir)):
+                with open(os.path.join(share_dir, name), "rb") as f:
+                    add_file(f"/share/feros/{name}", f.read(),
+                             0, 0, 0o644)
     if "fail2ban" in packages:
         add_file("/etc/services/fail2ban.svc", FAIL2BAN_SVC)
         add_file("/etc/fail2ban.conf", DEFAULT_FAIL2BAN)
@@ -397,6 +414,16 @@ def main():
     add_file("/etc/resolv.conf", DEFAULT_RESOLV, 0, 0, 0o644)
     add_file("/etc/net.conf", DEFAULT_NETCONF, 0, 0, 0o644)
     add_file("/home/readme.txt", b"This file lives on the FerOS disk.\n")
+    # Vietnamese rendering sample: a UTF-8 filename + content in
+    # /home, so Files shows precomposed diacritics out of the box
+    # (rendering only; no Telex/VNI input method yet -- see
+    # docs/DESKTOP-UI.md).  NFC, like the Inter atlas charset.
+    add_file("/home/Ti\u1ebfng Vi\u1ec7t.txt",
+             ("Ti\u1ebfng Vi\u1ec7t tr\u00ean FerOS: "
+              "\u0111\u1ee7 d\u1ea5u, \u01b0\u01a1\u00e2\u00ea\u00f4"
+              "\u0111.\n"
+              "UTF-8 rendering sample (no input method yet).\n"
+              ).encode("utf-8"))
     # A/B boot state, fixed 128 bytes (see PHASE-C.md).
     boot_conf = b"active=a\nbooted=a\ntries=0\n"
     boot_conf += b"#" * (128 - len(boot_conf))

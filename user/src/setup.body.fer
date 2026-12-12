@@ -1,0 +1,283 @@
+// setup — FerOS first-time setup, console wizard + session
+// leader (2026-12-12). The kernel spawns /bin/setup --session
+// as the console session leader when setup is needed (see
+// user/src/setup-core.fer for the trigger and the shared
+// apply logic; the Desktop GUI wizard uses the same core).
+// After setup completes (here, or in the GUI) it execs
+// /bin/login and waits, respawning it forever: the session
+// leader must never exit. Run by hand (`setup`) it runs the
+// wizard once and returns to the shell; `setup --check`
+// prints whether setup is needed (exit 0 = needed).
+//
+// Passwords are read with echo off, never logged, and the
+// buffers are zeroed after use.
+
+fn setup_login_loop(work: usize) {
+    loop {
+        let path = work + 2048;
+        let argv = work + 2304;
+        let _pp = buf_put_str(path, 0, "/bin/login");
+        write_u64(argv, path as u64);
+        let mut id = sys_call(SYS_EXEC, path, argv, 1);
+        let mut tries: usize = 0;
+        while id == -11 && tries < 100 {
+            sleep_ms(50);
+            id = sys_call(SYS_EXEC, path, argv, 1);
+            tries += 1;
+        }
+        if id < 0 {
+            print_str("setup: cannot exec /bin/login, retrying\r\n");
+            sleep_ms(1000);
+            continue;
+        }
+        let _code = sys_call(SYS_WAIT, id as usize, 0, 0);
+        // login never exits by design; if it does, respawn it.
+        sleep_ms(200);
+    }
+}
+
+fn setup_is_desktop(work: usize) -> bool {
+    let n = read_file("/etc/edition", work, 2048);
+    if n <= 0 {
+        return false;
+    }
+    su_has_line(work, n as usize, "FerOS edition: desktop")
+}
+
+// Desktop edition: the GUI wizard owns setup. Wait here so
+// the two wizards never run at once; Enter on the console
+// takes over (e.g. no GPU), and if the GUI finishes first
+// this returns and the caller goes to the login prompt.
+// Returns true = run the console wizard now.
+fn setup_wait_gui(work: usize) -> bool {
+    print_str("FerOS first-time setup: complete it on the graphical screen,\r\n");
+    print_str("or press Enter here to use the console wizard instead.\r\n");
+    let mut ticks_wait: usize = 0;
+    loop {
+        let mut ch: [u64; 1] = [0u64];
+        let cp: usize = unsafe { (&raw const ch[0]) as usize };
+        let n = sys_call(SYS_READ, 0, cp, 1);
+        if n > 0 {
+            let b = peek(cp, 0);
+            if b == 10u8 || b == 13u8 {
+                return true;
+            }
+        }
+        sleep_ms(10);
+        ticks_wait += 1;
+        if ticks_wait >= 50 {
+            ticks_wait = 0;
+            if !su_setup_needed(work) {
+                print_str("setup: completed on the graphical screen\r\n");
+                return false;
+            }
+        }
+    }
+}
+
+// Prompt for a password + confirmation into dst (zeroed on
+// mismatch). `what` is "root" or the username buffer label
+// already printed by the caller via prompt strings.
+fn setup_prompt_password(dst: usize, confirm: usize, first: &str) {
+    loop {
+        print_str(first);
+        let len = read_line(dst, 128, false);
+        print_str("\r\n");
+        if !su_valid_password(dst) {
+            print_str("setup: password must be 6-64 printable characters, no spaces\r\n");
+            su_zero(dst, 128);
+            continue;
+        }
+        print_str("Confirm password: ");
+        let clen = read_line(confirm, 128, false);
+        print_str("\r\n");
+        if len != clen || !su_buf_eq(dst, confirm) {
+            print_str("setup: passwords do not match, try again\r\n");
+            su_zero(dst, 128);
+            su_zero(confirm, 128);
+            continue;
+        }
+        su_zero(confirm, 128);
+        return;
+    }
+}
+
+fn setup_prompt_ip(dst: usize, prompt: &str) -> usize {
+    loop {
+        print_str(prompt);
+        let len = read_line(dst, 64, true);
+        let ip = parse_ip(dst, len);
+        if ip != 0 {
+            return ip;
+        }
+        print_str("setup: enter a dotted IPv4 address, e.g. 10.0.2.15\r\n");
+    }
+}
+
+// The wizard itself. Buffers live in `mem` (16 KiB):
+//   +0 rootpass, +256 confirm, +512 username, +768 userpass,
+//   +1024 hostname, +1280 choice/ip text, +4096 work (core)
+fn setup_wizard(mem: usize) -> bool {
+    let rootpass = mem;
+    let confirm = mem + 256;
+    let username = mem + 512;
+    let userpass = mem + 768;
+    let hostname = mem + 1024;
+    let text = mem + 1280;
+    let work = mem + 4096;
+    print_str("\r\nFerOS first-time setup\r\n");
+    print_str("This system has no configured accounts yet. Setup creates\r\n");
+    print_str("the root password and the first user; it runs only once.\r\n\r\n");
+    setup_prompt_password(rootpass, confirm, "Root password: ");
+    loop {
+        print_str("Username for the first user: ");
+        let _l = read_line(username, 64, true);
+        if su_valid_username(username) {
+            break;
+        }
+        print_str("setup: username must start with a letter or _, then\r\n");
+        print_str("letters, digits, _ or - (max 32, not root/www)\r\n");
+    }
+    print_str("Password for ");
+    print_buf(username, buf_len(username));
+    print_str(" (at least 6 characters)\r\n");
+    setup_prompt_password(userpass, confirm, "User password: ");
+    loop {
+        print_str("Hostname [feros]: ");
+        let len = read_line(hostname, 64, true);
+        if len == 0 {
+            let _h = buf_put_str(hostname, 0, "feros");
+            break;
+        }
+        if su_valid_hostname(hostname) {
+            break;
+        }
+        print_str("setup: hostname is letters, digits and - (max 63)\r\n");
+    }
+    let mut netmode: usize = 0;
+    loop {
+        print_str("Network: 1) DHCP (default)  2) Static\r\nChoice [1]: ");
+        let len = read_line(text, 64, true);
+        if len == 0 || buf_eq_str(text, len, "1") {
+            netmode = 0;
+            break;
+        }
+        if buf_eq_str(text, len, "2") {
+            netmode = 1;
+            break;
+        }
+        print_str("setup: enter 1 or 2\r\n");
+    }
+    let mut ip: usize = 0;
+    let mut mask: usize = 0;
+    let mut gw: usize = 0;
+    let mut dns: usize = 0;
+    if netmode == 1 {
+        ip = setup_prompt_ip(text, "IP address: ");
+        mask = setup_prompt_ip(text, "Netmask: ");
+        gw = setup_prompt_ip(text, "Gateway: ");
+        dns = setup_prompt_ip(text, "DNS server: ");
+    }
+    print_str("Applying setup...\r\n");
+    let r = su_apply(
+        work, rootpass, username, userpass, hostname,
+        netmode, ip, mask, gw, dns, 0,
+    );
+    su_zero(rootpass, 128);
+    su_zero(userpass, 128);
+    su_zero(confirm, 128);
+    if r != 0 {
+        print_str("setup: failed (code ");
+        print_i64(r);
+        print_str("); nothing was marked complete, reboot to retry\r\n");
+        return false;
+    }
+    print_str("setup: complete user=");
+    print_buf(username, buf_len(username));
+    print_str(" hostname=");
+    print_buf(hostname, buf_len(hostname));
+    if netmode == 1 {
+        print_str(" network=static\r\n");
+    } else {
+        print_str(" network=dhcp\r\n");
+        let d = su_run_dhcp(work);
+        if d == 0 {
+            print_str("setup: dhcp lease applied\r\n");
+        } else {
+            print_str("setup: dhcp no lease, static defaults kept\r\n");
+        }
+    }
+    true
+}
+
+fn run() {
+    let mut mem_vec: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < 2048 {
+        mem_vec.push(0u64);
+        i += 1;
+    }
+    let mem: usize = unsafe { (&raw const mem_vec[0]) as usize };
+    let work = mem + 4096;
+    let mut session = false;
+    if argc() >= 2 {
+        let a1 = argv_ptr(1);
+        if buf_eq_str(a1, buf_len(a1), "--check") {
+            if su_setup_needed(work) {
+                print_str("setup: needed\r\n");
+                exit(0);
+            }
+            print_str("setup: not needed (already complete)\r\n");
+            exit(1);
+        }
+        if buf_eq_str(a1, buf_len(a1), "--session") {
+            session = true;
+        }
+    }
+    if my_uid() != 0 {
+        print_str("setup: must run as root\r\n");
+        exit(1);
+    }
+    if !su_setup_needed(work) {
+        print_str("setup: already complete\r\n");
+        if session {
+            setup_login_loop(work);
+        }
+        exit(0);
+    }
+    if session && setup_is_desktop(work) {
+        if !setup_wait_gui(work) {
+            setup_login_loop(work);
+        }
+    }
+    let ok = setup_wizard(mem);
+    if session {
+        if !ok {
+            // Do not fall through to a login nobody can pass:
+            // wait, then retry the wizard.
+            sleep_ms(2000);
+            loop {
+                if setup_wizard(mem) {
+                    break;
+                }
+                sleep_ms(2000);
+            }
+        }
+        setup_login_loop(work);
+    }
+    exit(if ok { 0 } else { 1 });
+}
+
+fn main() {
+    // Heap scratch (desktop pattern): the stack-array scratch
+    // used by login/useradd aliases deeper call frames here.
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < 1024 {
+        scratch_vec.push(0u64);
+        i += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    run();
+}

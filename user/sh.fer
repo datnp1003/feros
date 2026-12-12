@@ -30,7 +30,19 @@ const SYS_TIME: usize = 30;
 const SYS_HALT: usize = 31;
 const SYS_EXEC_AS: usize = 32;
 const SYS_STAT: usize = 34;
-const SYS_KILL: usize = 44; // Phase E
+const SYS_PIPE: usize = 43; // Phase E
+const SYS_KILL: usize = 44;
+const SYS_STDIO_PIPE: usize = 45; // Desktop UI: stdio_pipe(op, ep)
+const KEY_UP: usize = 128;
+const KEY_DOWN: usize = 129;
+const KEY_LEFT: usize = 130;
+const KEY_RIGHT: usize = 131;
+const KEY_SHIFT_TAB: usize = 132;
+const KEY_PAGE_UP: usize = 133;
+const KEY_PAGE_DOWN: usize = 134;
+const KEY_HOME: usize = 135;
+const KEY_END: usize = 136;
+const KEY_DELETE: usize = 137; // Phase E
 
 const OPEN_READ: usize = 0;
 const OPEN_WRITE: usize = 1;
@@ -84,6 +96,11 @@ fn print_buf(p: usize, len: usize) {
     let mut done: usize = 0;
     while done < len {
         let n = sys_call(SYS_WRITE, 1, p + done, len - done);
+        if n == -11 {
+            // EAGAIN: pipe/log ring full; wait for the reader.
+            sys_call(SYS_SLEEP, 10, 0, 0);
+            continue;
+        }
         if n <= 0 {
             break;
         }
@@ -211,6 +228,11 @@ fn read_line(buf: usize, max: usize, echo: bool) -> usize {
         let mut ch: [u64; 1] = [0u64];
         let cp: usize = unsafe { (&raw const ch[0]) as usize };
         let n = sys_call(SYS_READ, 0, cp, 1);
+        if n == -32 {
+            // EPIPE: stdio pipe closed (Terminal went away).
+            poke(buf, 0, 0u8);
+            return 999999;
+        }
         if n <= 0 {
             sys_call(SYS_SLEEP, 10, 0, 0);
             continue;
@@ -231,6 +253,9 @@ fn read_line(buf: usize, max: usize, echo: bool) -> usize {
                 }
             }
             continue;
+        }
+        if b < 32u8 || b >= 127u8 {
+            continue; // Esc/Tab/arrows etc. are not line input
         }
         if len + 1 < max {
             poke(buf, len, b);
@@ -383,6 +408,9 @@ fn run() {
             print_str("feros$ ");
         }
         let len = read_line(line, 512, true);
+        if len > 512 {
+            exit(0); // stdio pipe closed (Terminal closed)
+        }
         if len == 0 {
             continue;
         }
@@ -508,5 +536,25 @@ fn main() {
     let mut buf: [u64; 1024];
     let bp: usize = unsafe { (&raw const buf[1023]) as usize };
     init_scratch(bp);
+    // Desktop UI Terminal: sh --stdio-pipe <name> connects to
+    // the desktop's named pipe and redirects stdin/stdout to
+    // it (children inherit). No line discipline: the desktop
+    // sends whole lines, echo comes back through the pipe.
+    if argc() >= 3 {
+        let a1 = argv_ptr(1);
+        let mut alen: usize = 0;
+        while peek(a1, alen) != 0u8 {
+            alen += 1;
+        }
+        if buf_eq_str(a1, alen, "--stdio-pipe") {
+            let ep = sys_call(SYS_PIPE, 1, argv_ptr(2), 0);
+            if ep < 0 {
+                exit(1);
+            }
+            if sys_call(SYS_STDIO_PIPE, 2, ep as usize, 0) < 0 {
+                exit(1);
+            }
+        }
+    }
     run();
 }

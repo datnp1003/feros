@@ -229,6 +229,49 @@ def boot(r, g, tag):
     time.sleep(1)
     return ok
 
+
+def type_text(g, text):
+    keymap = {"-": "minus", ".": "dot", " ": "spc", "_": "shift-minus"}
+    for ch in text:
+        g.monitor(f"sendkey {keymap.get(ch, ch)}")
+        time.sleep(0.12)
+    time.sleep(0.5)
+
+def press(g, name):
+    g.monitor(f"sendkey {name}")
+    time.sleep(0.5)
+
+def complete_gui_setup(r, g):
+    """Fresh Desktop image: drive the first-time setup wizard
+    (docs/SETUP.md) to the sign-in screen. Creates
+    root/rootpass1 and alice/secret1, DHCP default."""
+    r.note(g.wait_for("desktop: setup screen up", 180),
+           "setup screen up on fresh image")
+    type_text(g, "rootpass1"); press(g, "tab")
+    type_text(g, "rootpass1"); press(g, "ret")
+    time.sleep(1)
+    type_text(g, "alice"); press(g, "tab")
+    type_text(g, "secret1"); press(g, "tab")
+    type_text(g, "secret1"); press(g, "ret")
+    time.sleep(1)
+    for _ in range(4):
+        press(g, "tab")
+    press(g, "ret")
+    r.note(g.wait_for("desktop: sign-in screen up", 180),
+           "desktop shell sign-in screen")
+    r.note(b"setup complete user=alice" in g.buf,
+           "GUI setup complete")
+
+def serial_login_root(r, g):
+    """After setup the console session leader is /bin/login."""
+    r.note(g.wait_for("FerOS login: ", 60), "console login prompt")
+    g.send("root")
+    r.note(g.wait_for("Password: ", 30), "console password prompt")
+    g.send("rootpass1")
+    r.note(g.wait_for("Welcome, root (uid=0)", 60),
+           "console login as root")
+    r.note(g.wait_for("feros$ ", 30), "console shell prompt")
+
 def scenario_gpu(r, kernel, disk):
     g = Guest(kernel, disk, "gpu")
     try:
@@ -346,6 +389,12 @@ def click(g, x, y):
     time.sleep(0.6)
 
 def scenario_desktop(r, kernel, disk):
+    # Desktop UI round: the shell boots to the sign-in panel
+    # (docs/DESKTOP-UI.md) after first-time setup on a fresh
+    # image (docs/SETUP.md); gui-apps is no longer
+    # auto-launched. Full GUI flow is gated by
+    # tests/qemu/desktop-ui.sh; this scenario keeps the
+    # Phase E restart proof.
     import re
     g = Guest(kernel, disk, "desktop")
     try:
@@ -356,61 +405,40 @@ def scenario_desktop(r, kernel, disk):
         r.note(m is not None, "display-server service task known",
                m.group(1).decode() if m else "")
         ds_task = int(m.group(1)) if m else 0
-        r.note(g.wait_for("desktop: first frame presented", 180),
-               "desktop shell first frame")
-        ok = b"gui-apps: window up" in g.buf or \
-            g.wait_for("gui-apps: window up", 120)
-        r.note(ok, "gui-apps window up")
+        complete_gui_setup(r, g)
         ppm = None
         for _ in range(45):
             time.sleep(2)
             ppm = g.screendump("desktop-1")
-            if pixel(ppm, 512, 750) == (10, 20, 32) \
-                    and pixel(ppm, 700, 440) == (46, 74, 104):
+            if pixel(ppm, 330, 214) == (34, 52, 74):
                 break
-        r.note(pixel(ppm, 512, 750) == (10, 20, 32), "taskbar colour",
-               str(pixel(ppm, 512, 750)))
-        r.note(pixel(ppm, 60, 60) == (14, 26, 43), "desktop background navy",
+        r.note(pixel(ppm, 330, 214) == (34, 52, 74), "sign-in panel colour",
+               str(pixel(ppm, 330, 214)))
+        r.note(pixel(ppm, 60, 60) == (7, 19, 38), "desktop wallpaper",
                str(pixel(ppm, 60, 60)))
-        r.note(pixel(ppm, 700, 440) == (46, 74, 104), "gui-apps title bar",
-               str(pixel(ppm, 700, 440)))
-        r.note(pixel(ppm, 946, 444) == (200, 90, 46), "gui-apps close box accent",
-               str(pixel(ppm, 946, 444)))
-        # Click the desktop shell's "Click me" button (ui-demo
-        # coordinates for the same window geometry).
-        click(g, 216, 188)
-        r.note(g.wait_for("desktop: button clicked count=1", 90),
-               "desktop button click routed")
-        diff = 0
-        for _ in range(30):
-            ppm2 = g.screendump("desktop-2-clicked")
-            diff = sum(1 for a, b in zip(ppm[2], ppm2[2]) if a != b)
-            if diff > 50:
-                break
-            time.sleep(2)
-        r.note(diff > 50, "screendump changed after click", f"{diff} bytes differ")
-        # Click gui-apps button.
-        click(g, 696, 558)
-        r.note(g.wait_for("gui-apps: button pressed count=1", 90),
-               "gui-apps button click routed")
+        r.note(pixel(ppm, 360, 466) == (46, 74, 104),
+               "sign-in button colour", str(pixel(ppm, 360, 466)))
+        r.note(b"gui-apps: window up" not in g.buf,
+               "gui-apps not auto-launched")
         # Kill the display server: supervisor must restart it and
-        # the desktop must come back; shell/httpd keep running.
+        # the shell must return to the sign-in screen. The
+        # console is at the login prompt after setup.
+        serial_login_root(r, g)
         g.send(f"guitest kill {ds_task}")
         r.note(g.wait_for("service display-server exited", 30),
                "display server exit noticed")
         r.note(g.wait_for("restarts=1", 30), "display server restarted")
-        r.note(g.wait_for("desktop: first frame presented", 180),
-               "desktop back after restart")
+        r.note(g.wait_for("desktop: sign-in screen up", 180),
+               "sign-in back after restart")
         ppm3 = None
         for _ in range(45):
             time.sleep(2)
             ppm3 = g.screendump("desktop-3-restarted")
-            if pixel(ppm3, 512, 750) == (10, 20, 32):
+            if pixel(ppm3, 330, 214) == (34, 52, 74):
                 break
-        r.note(pixel(ppm3, 512, 750) == (10, 20, 32),
-               "taskbar back after restart", str(pixel(ppm3, 512, 750)))
-        r.note(pixel(ppm3, 700, 440) == (46, 74, 104),
-               "gui-apps back after restart", str(pixel(ppm3, 700, 440)))
+        r.note(pixel(ppm3, 330, 214) == (34, 52, 74),
+               "sign-in panel back after restart",
+               str(pixel(ppm3, 330, 214)))
     finally:
         g.close("desktop")
 
@@ -422,24 +450,23 @@ def scenario_edition(r, kernel, disk):
     try:
         if not boot(r, g, "edition"):
             return
-        r.note(g.wait_for("desktop: first frame presented", 180),
-               "graphical desktop first frame")
+        complete_gui_setup(r, g)
         ppm = None
         for _ in range(45):
             time.sleep(2)
             ppm = g.screendump("edition-desktop")
-            if pixel(ppm, 512, 750) == (10, 20, 32) \
-                    and pixel(ppm, 700, 440) == (46, 74, 104):
+            if pixel(ppm, 330, 214) == (34, 52, 74):
                 break
-        r.note(pixel(ppm, 512, 750) == (10, 20, 32), "taskbar on screen",
-               str(pixel(ppm, 512, 750)))
-        r.note(pixel(ppm, 700, 440) == (46, 74, 104),
-               "gui-apps window on screen", str(pixel(ppm, 700, 440)))
+        r.note(pixel(ppm, 330, 214) == (34, 52, 74),
+               "sign-in panel on screen", str(pixel(ppm, 330, 214)))
+        r.note(pixel(ppm, 60, 60) == (7, 19, 38),
+               "desktop background on screen", str(pixel(ppm, 60, 60)))
         # Server services still run in the Desktop edition.
         log = g.buf.decode(errors="replace")
         r.note("service httpd started" in log, "httpd service running")
         r.note("service display-server started" in log,
                "display-server service running")
+        serial_login_root(r, g)
         g.send("cat /etc/edition")
         r.note(g.wait_for("packages:", 30), "/etc/edition readable")
         time.sleep(2)
